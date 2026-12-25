@@ -1,0 +1,310 @@
+//! Core configuration, input enums, events, native surface handles, and C-string helpers.
+
+import core.ffi
+import dynload
+import std.alloc
+import std.ffi as sffi
+
+const MAX_WINDOW_DIM: I32 = 16384 as I32
+const MAX_TITLE_BYTES: I64 = 1024
+const MIN_EVENTS_PER_POLL: I64 = 1
+const MAX_EVENTS_PER_POLL: I64 = 65536
+const DEFAULT_MAX_EVENTS_PER_POLL: I64 = 1024
+const DEFAULT_MAX_PIXELS_BYTES: I64 = 67_108_864
+const MIN_SCALE_FACTOR: F64 = 0.0
+const MAX_SCALE_FACTOR: F64 = 16.0
+const CSTRING_STACK_CAP: I64 = 1024
+
+/// Configuration for opening a native or mock window (all fields defaulted per P6).
+pub struct WindowConfig {
+	pub title: String = "Lin Window"
+	pub width: I32 = 1280 as I32
+	pub height: I32 = 720 as I32
+	pub resizable: Bool = true
+	pub visible: Bool = true
+	pub vsync: Bool = true
+	pub highDpi: Bool = true
+	pub frameless: Bool = false
+	pub glMajor: I32 = 3 as I32
+	pub glMinor: I32 = 3 as I32
+	pub enableGlContext: Bool = false
+	pub maxEventsPerPoll: I64 = 1024
+	pub maxPixelsBytes: I64 = 67_108_864
+}
+
+def WindowConfig {
+	/// Returns the default `WindowConfig` (1280x720, resizable, visible, vsync, highDpi).
+	pub fun Default() -> WindowConfig {
+		WindowConfig{}
+	}
+
+	/// Validates dimensions, title safety, OpenGL version, event cap, and pixel buffer budget.
+	pub fun Validate(self) -> Unit ! WindowError {
+		if self.width <= 0 as I32 || self.width > MAX_WINDOW_DIM || self.height <= 0 as I32 ||
+				self.height > MAX_WINDOW_DIM {
+			return .Err(WindowError.New(.InvalidConfig, "window dimensions must be in 1..16384"))
+		}
+		if self.title.Len() > MAX_TITLE_BYTES {
+			return .Err(WindowError.New(.InvalidConfig, "window title exceeds 1024 bytes"))
+		}
+		if HasNulByte(self.title) {
+			return .Err(WindowError.New(.InvalidConfig, "window title must not contain NUL byte"))
+		}
+		if self.enableGlContext && (self.glMajor < 3 as I32 || self.glMinor < 0 as I32) {
+			return .Err(WindowError.New(.InvalidConfig, "OpenGL context requires version >= 3.0"))
+		}
+		if self.maxEventsPerPoll < MIN_EVENTS_PER_POLL || self.maxEventsPerPoll > MAX_EVENTS_PER_POLL {
+			return .Err(WindowError.New(.InvalidConfig, "maxEventsPerPoll must be in 1..65536"))
+		}
+		if self.maxPixelsBytes <= 0 {
+			return .Err(WindowError.New(.InvalidConfig, "maxPixelsBytes must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Cross-platform keyboard key codes (physical/logical canonical mapping).
+pub enum KeyCode {
+	Unknown
+	A
+	B
+	C
+	D
+	E
+	F
+	G
+	H
+	I
+	J
+	K
+	L
+	M
+	N
+	O
+	P
+	Q
+	R
+	S
+	T
+	U
+	V
+	W
+	X
+	Y
+	Z
+	Num0
+	Num1
+	Num2
+	Num3
+	Num4
+	Num5
+	Num6
+	Num7
+	Num8
+	Num9
+	F1
+	F2
+	F3
+	F4
+	F5
+	F6
+	F7
+	F8
+	F9
+	F10
+	F11
+	F12
+	Escape
+	Enter
+	Space
+	Tab
+	Backspace
+	Delete
+	Insert
+	Home
+	End
+	PageUp
+	PageDown
+	Up
+	Down
+	Left
+	Right
+	LeftShift
+	RightShift
+	LeftCtrl
+	RightCtrl
+	LeftAlt
+	RightAlt
+	LeftSuper
+	RightSuper
+	Minus
+	Equal
+	LeftBracket
+	RightBracket
+	Comma
+	Period
+	Slash
+	Semicolon
+	Apostrophe
+	Backslash
+	Grave
+}
+
+/// Cross-platform mouse button identifiers.
+pub enum MouseButton {
+	Left
+	Right
+	Middle
+	X1
+	X2
+	Unknown(U32)
+}
+
+/// Normalized window & input events drained by `Window.PollEvents`.
+pub enum WindowEvent {
+	CloseRequested
+	Resized {
+		width: I32
+		height: I32
+	}
+	ScaleChanged {
+		scale: F64
+	}
+	Focused {
+		focused: Bool
+	}
+	KeyDown {
+		key: KeyCode
+		repeat: Bool
+	}
+	KeyUp {
+		key: KeyCode
+	}
+	TextInput {
+		codepoint: U32
+	}
+	MouseMove {
+		x: F64
+		y: F64
+	}
+	MouseDown {
+		button: MouseButton
+		x: F64
+		y: F64
+	}
+	MouseUp {
+		button: MouseButton
+		x: F64
+		y: F64
+	}
+	MouseWheel {
+		deltaX: F64
+		deltaY: F64
+	}
+	EventsDropped {
+		count: I64
+	}
+}
+
+/// Identifies the native backend owning a `NativeSurfaceHandle`.
+pub enum NativeSurfaceBackend {
+	Mock
+	MacOSCocoa
+	WindowsWin32
+	LinuxX11
+	Unsupported
+}
+
+/// Opaque platform-native surface and optional graphics context handles.
+/// Never dereference pointers without checking `backend` and `IsValid()`.
+pub struct NativeSurfaceHandle {
+	pub backend: NativeSurfaceBackend = .Unsupported
+	/// macOS: `NSWindow*`; Windows: `HWND`; Linux X11: `Window` cast to `USize`.
+	pub windowHandle: USize = 0usize
+	/// macOS: `NSView*` (contentView); Windows: `HDC`; Linux X11: `Display*` cast to `USize`.
+	pub displayOrView: USize = 0usize
+	/// macOS: `CALayer*` / `CAMetalLayer*`; Windows: `HINSTANCE`; Linux X11: `GLXFBConfig` or visual id.
+	pub layerHandle: USize = 0usize
+	/// Optional native GL context (`NSOpenGLContext*` / `HGLRC` / `GLXContext`). Zero when `enableGlContext == false`.
+	pub glContextHandle: USize = 0usize
+}
+
+def NativeSurfaceHandle {
+	/// Returns an empty, invalid handle.
+	pub fun Empty() -> NativeSurfaceHandle {
+		NativeSurfaceHandle{}
+	}
+
+	/// Returns `true` when `backend` is not `.Unsupported` and `windowHandle` is non-zero.
+	pub fun IsValid(self) -> Bool {
+		match self.backend {
+			.Unsupported => false
+			_ => self.windowHandle != 0usize
+		}
+	}
+}
+
+fun IsFinitePositiveScale(scale: F64) -> Bool {
+	// NaN comparisons are always false, and Inf fails `<= MAX_SCALE_FACTOR`.
+	scale > MIN_SCALE_FACTOR && scale <= MAX_SCALE_FACTOR
+}
+
+// --- C-String Stack/Fallback Helper ---
+
+let gCStringFallbackLock: dynload.LoaderLock = dynload.LoaderLock.New()
+
+fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
+	let n = s.Len()
+	if n < CSTRING_STACK_CAP {
+		var buf: Array[U8, CSTRING_STACK_CAP] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			buf[i] = s.ByteAt(i)
+			i += 1
+		}
+		buf[n] = 0u8
+		// SAFETY: `buf` is stack-allocated with length `CSTRING_STACK_CAP > n`, NUL-terminated at `n`,
+		// and remains live for the synchronous duration of `op`.
+		return unsafe { op(buf.AsPtr()) }
+	}
+	gCStringFallbackLock.With(() => {
+		match sffi.ToCString(s) {
+			.Some(p) => {
+				defer {
+					// SAFETY: `p` was freshly allocated by `sffi.ToCString` and is freed once on exit.
+					unsafe alloc.Free(p)
+				}
+				op(p)
+			}
+			.None => .None
+		}
+	})
+}
+
+fun WithCStringI64(s: String, op: (*U8) -> I64) -> I64 {
+	let n = s.Len()
+	if n < CSTRING_STACK_CAP {
+		var buf: Array[U8, CSTRING_STACK_CAP] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			buf[i] = s.ByteAt(i)
+			i += 1
+		}
+		buf[n] = 0u8
+		// SAFETY: `buf` is stack-allocated with length `CSTRING_STACK_CAP > n`, NUL-terminated at `n`,
+		// and remains live for the synchronous duration of `op`.
+		return unsafe { op(buf.AsPtr()) }
+	}
+	gCStringFallbackLock.With(() => {
+		match sffi.ToCString(s) {
+			.Some(p) => {
+				defer {
+					// SAFETY: `p` was freshly allocated by `sffi.ToCString` and is freed once on exit.
+					unsafe alloc.Free(p)
+				}
+				op(p)
+			}
+			.None => -1
+		}
+	})
+}

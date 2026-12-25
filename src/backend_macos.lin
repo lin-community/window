@@ -1,0 +1,526 @@
+//! macOS Cocoa native window backend (`libobjc.A.dylib` + AppKit / CoreGraphics / QuartzCore / OpenGL).
+//! All `objc_msgSend` calls are strictly cast to non-variadic `core.ffi.CFunc[...]` matching the target
+//! IMP signature (Apple AAPCS64 safe per `ISSUE-096` / `#87`). `BOOL` returns are read as `U8 != 0u8`.
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.ffi
+import core.mem
+import dynload
+import std.alloc
+
+// NSWindowStyleMask
+const NS_STYLE_BORDERLESS: U64 = 0u64
+const NS_STYLE_RESIZABLE_BIT: U64 = 8u64
+const NS_STYLE_FIXED: U64 = 7u64
+const NS_STYLE_RESIZABLE: U64 = 15u64
+const NS_BACKING_BUFFERED: U64 = 2u64
+const NS_APP_POLICY_REGULAR: I64 = 0
+const NS_EVENT_MASK_ANY: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// NSEventType constants
+const NS_EV_LEFT_DOWN: U64 = 1u64
+const NS_EV_LEFT_UP: U64 = 2u64
+const NS_EV_RIGHT_DOWN: U64 = 3u64
+const NS_EV_RIGHT_UP: U64 = 4u64
+const NS_EV_MOUSE_MOVED: U64 = 5u64
+const NS_EV_LEFT_DRAGGED: U64 = 6u64
+const NS_EV_RIGHT_DRAGGED: U64 = 7u64
+const NS_EV_KEY_DOWN: U64 = 10u64
+const NS_EV_KEY_UP: U64 = 11u64
+const NS_EV_SCROLL_WHEEL: U64 = 22u64
+const NS_EV_OTHER_DOWN: U64 = 25u64
+const NS_EV_OTHER_UP: U64 = 26u64
+const NS_EV_OTHER_DRAGGED: U64 = 27u64
+
+// CoreGraphics: kCGBitmapByteOrder32Big (4 << 12) | kCGImageAlphaLast (3) => [R, G, B, A] straight alpha
+const CG_BITMAP_RGBA8888: U32 = 16387u32
+const CG_RENDERING_INTENT_DEFAULT: I32 = 0 as I32
+
+// NSOpenGLPixelFormatAttribute constants
+const NS_GL_PFA_DOUBLE_BUFFER: U32 = 5u32
+const NS_GL_PFA_DEPTH_SIZE: U32 = 12u32
+const NS_GL_PFA_OPENGL_PROFILE: U32 = 99u32
+const NS_GL_PROFILE_3_2_CORE: U32 = 0x3200u32
+
+struct MacWindowApi {
+	objcGetClass: dynload.DynSymbol
+	selRegisterName: dynload.DynSymbol
+	objcMsgSend: dynload.DynSymbol
+	cgColorSpaceCreateDeviceRGB: dynload.DynSymbol
+	cgColorSpaceRelease: dynload.DynSymbol
+	cgDataProviderCreateWithData: dynload.DynSymbol
+	cgDataProviderRelease: dynload.DynSymbol
+	cgImageCreate: dynload.DynSymbol
+	cgImageRelease: dynload.DynSymbol
+}
+
+struct NativeBackend {
+	api: MacWindowApi
+	window: ?*ffi.CVoid
+	contentView: ?*ffi.CVoid
+	layer: ?*ffi.CVoid
+	glContext: ?*ffi.CVoid
+	colorSpace: ?*ffi.CVoid
+	lastWidth: I32
+	lastHeight: I32
+	lastScale: F64
+	wasVisible: Bool
+	emittedClose: Bool
+}
+
+struct PlatformOpenResult {
+	backend: NativeBackend
+	handle: NativeSurfaceHandle
+	scale: F64
+}
+
+let gMacRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gMacRegSlot: Channel[dynload.SafeRegistry[MacWindowApi]] = Channel[dynload.SafeRegistry[MacWindowApi]].New(1)
+let gMacAppReadyLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gMacAppReadySlot: Channel[Bool] = Channel[Bool].New(1)
+
+fun GetMacRegistry() -> dynload.SafeRegistry[MacWindowApi] {
+	gMacRegLock.With(() => {
+		match gMacRegSlot.TryRecv() {
+			.Ok(reg) => {
+				_ = gMacRegSlot.TrySend(reg)
+				reg
+			}
+			_ => {
+				let reg = dynload.SafeRegistry[MacWindowApi].New()
+				_ = gMacRegSlot.TrySend(reg)
+				reg
+			}
+		}
+	})
+}
+
+fun MacMarkAppLaunched() -> Bool {
+	gMacAppReadyLock.With(() => {
+		match gMacAppReadySlot.TryRecv() {
+			.Ok(done) => {
+				_ = gMacAppReadySlot.TrySend(done)
+				done
+			}
+			_ => {
+				_ = gMacAppReadySlot.TrySend(true)
+				false
+			}
+		}
+	})
+}
+
+@NoGC
+fun MacFreePixelBuffer(info: ?*ffi.CVoid, data: ?*ffi.CVoid, size: USize) {
+	_ = info
+	_ = size
+	if let .Some(ptr) = data {
+		// SAFETY: `ptr` was allocated by `std.alloc.TryAlloc[U8]` when constructing `CGDataProvider`.
+		unsafe {
+			alloc.Free(ptr as *U8)
+		}
+	}
+}
+
+fun ResolveMacWindowApi(handle: dynload.DynHandle, path: String) -> MacWindowApi ! dynload.DynError {
+	_ = path
+	let getClassSym = try dynload.Sym(handle, "objc_getClass")
+	let selSym = try dynload.Sym(handle, "sel_registerName")
+	let msgSym = try dynload.Sym(handle, "objc_msgSend")
+	// Keep system frameworks mapped for process lifetime via intentional retention (no premature dlclose).
+	_ = try dynload.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
+	let cg = try dynload.Open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+	_ = try dynload.Open("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
+	let csCreate = try dynload.Sym(cg, "CGColorSpaceCreateDeviceRGB")
+	let csRelease = try dynload.Sym(cg, "CGColorSpaceRelease")
+	let dpCreate = try dynload.Sym(cg, "CGDataProviderCreateWithData")
+	let dpRelease = try dynload.Sym(cg, "CGDataProviderRelease")
+	let imgCreate = try dynload.Sym(cg, "CGImageCreate")
+	let imgRelease = try dynload.Sym(cg, "CGImageRelease")
+	.Ok(MacWindowApi{
+		objcGetClass: getClassSym
+		selRegisterName: selSym
+		objcMsgSend: msgSym
+		cgColorSpaceCreateDeviceRGB: csCreate
+		cgColorSpaceRelease: csRelease
+		cgDataProviderCreateWithData: dpCreate
+		cgDataProviderRelease: dpRelease
+		cgImageCreate: imgCreate
+		cgImageRelease: imgRelease
+	})
+}
+
+fun LoadMacWindowApi() -> MacWindowApi ! WindowError {
+	let reg = GetMacRegistry()
+	if let .Some(api) = reg.Current() {
+		return .Ok(api)
+	}
+	let cands: List[String] = ["/usr/lib/libobjc.A.dylib"]
+	match reg.LoadCandidates(cands, ResolveMacWindowApi) {
+		.Ok(api) => .Ok(api)
+		.Err(e) => .Err(MapDynError(e))
+	}
+}
+
+fun MacClass(api: MacWindowApi, name: String) -> ?*ffi.CVoid {
+	let fn = api.objcGetClass.AsFunc[(*U8) -> ?*ffi.CVoid]()
+	// SAFETY: `objc_getClass` takes a NUL-terminated C string valid for the call.
+	WithCStringPtr(name, (c) => unsafe { fn.Call(c) })
+}
+
+fun MacSel(api: MacWindowApi, name: String) -> ?*ffi.CVoid {
+	let fn = api.selRegisterName.AsFunc[(*U8) -> ?*ffi.CVoid]()
+	// SAFETY: `sel_registerName` takes a NUL-terminated C string valid for the call.
+	WithCStringPtr(name, (c) => unsafe { fn.Call(c) })
+}
+
+fun MacNSString(api: MacWindowApi, text: String) -> ?*ffi.CVoid {
+	let cls = match MacClass(api, "NSString") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let sel = match MacSel(api, "stringWithUTF8String:") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msg = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *U8) -> ?*ffi.CVoid]()
+	// SAFETY: Non-variadic `objc_msgSend` matches `+[NSString stringWithUTF8String:]`.
+	WithCStringPtr(text, (c) => unsafe { msg.Call(cls, sel, c) })
+}
+
+fun MacRelease(api: MacWindowApi, obj: ?*ffi.CVoid) {
+	let target = match obj {
+		.Some(p) => p
+		.None => return
+	}
+	if let .Some(sel) = MacSel(api, "release") {
+		let msg = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+		// SAFETY: Non-variadic `objc_msgSend` matches `-[NSObject release]`.
+		unsafe {
+			msg.Call(target, sel)
+		}
+	}
+}
+
+fun MacPoolBegin(api: MacWindowApi) -> ?*ffi.CVoid {
+	let cls = match MacClass(api, "NSAutoreleasePool") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let selAlloc = match MacSel(api, "alloc") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let selInit = match MacSel(api, "init") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	// SAFETY: Non-variadic `objc_msgSend` matches `alloc`/`init` on `NSAutoreleasePool`.
+	let p = match unsafe { msg0.Call(cls, selAlloc) } {
+		.Some(raw) => raw
+		.None => return .None
+	}
+	// SAFETY: Initializes freshly allocated `NSAutoreleasePool`.
+	unsafe {
+		msg0.Call(p, selInit)
+	}
+}
+
+fun MacPoolDrain(api: MacWindowApi, pool: ?*ffi.CVoid) {
+	let p = match pool {
+		.Some(raw) => raw
+		.None => return
+	}
+	if let .Some(sel) = MacSel(api, "drain") {
+		let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+		// SAFETY: Drains the pool created by `MacPoolBegin` on this frame.
+		unsafe {
+			msgVoid0.Call(p, sel)
+		}
+	}
+}
+
+fun MacEnsureAppReady(api: MacWindowApi) -> ?*ffi.CVoid {
+	let cls = match MacClass(api, "NSApplication") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let selShared = match MacSel(api, "sharedApplication") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	// SAFETY: Non-variadic `objc_msgSend` matches `+[NSApplication sharedApplication]`.
+	let app = match unsafe { msg0.Call(cls, selShared) } {
+		.Some(a) => a
+		.None => return .None
+	}
+	if !MacMarkAppLaunched() {
+		if let .Some(selPolicy) = MacSel(api, "setActivationPolicy:") {
+			let msgI64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, I64) -> U8]()
+			// SAFETY: Non-variadic `objc_msgSend` matches `-[NSApplication setActivationPolicy:]`.
+			_ = unsafe { msgI64.Call(app, selPolicy, NS_APP_POLICY_REGULAR) }
+		}
+		if let .Some(selFinish) = MacSel(api, "finishLaunching") {
+			let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+			// SAFETY: Marks `NSApplication` launch complete for custom polling loop.
+			unsafe {
+				msgVoid0.Call(app, selFinish)
+			}
+		}
+	}
+	.Some(app)
+}
+
+fun MacCreateGlContext(api: MacWindowApi, view: *ffi.CVoid) -> ?*ffi.CVoid {
+	let pfCls = match MacClass(api, "NSOpenGLPixelFormat") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let ctxCls = match MacClass(api, "NSOpenGLContext") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let selAlloc = match MacSel(api, "alloc") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let selInitAttrs = match MacSel(api, "initWithAttributes:") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let selInitFmt = match MacSel(api, "initWithFormat:shareContext:") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgInitAttrs = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *U32) -> ?*ffi.CVoid]()
+	let msgInitFmt = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+
+	var attrs: Array[U32, 7] = [
+		NS_GL_PFA_OPENGL_PROFILE, NS_GL_PROFILE_3_2_CORE, NS_GL_PFA_DOUBLE_BUFFER,
+		NS_GL_PFA_DEPTH_SIZE, 24u32, 0u32, 0u32
+	]
+	// SAFETY: Non-variadic `objc_msgSend` matches `NSOpenGLPixelFormat alloc/initWithAttributes:`.
+	let pfAlloc = match unsafe { msg0.Call(pfCls, selAlloc) } {
+		.Some(p) => p
+		.None => return .None
+	}
+	// SAFETY: Initializes `NSOpenGLPixelFormat` with stack-allocated attribute array.
+	let pf = match unsafe { msgInitAttrs.Call(pfAlloc, selInitAttrs, attrs.AsPtr()) } {
+		.Some(p) => p
+		.None => {
+			MacRelease(api, .Some(pfAlloc))
+			return .None
+		}
+	}
+	// SAFETY: Non-variadic `objc_msgSend` matches `NSOpenGLContext alloc/initWithFormat:shareContext:`.
+	let ctxAlloc = match unsafe { msg0.Call(ctxCls, selAlloc) } {
+		.Some(c) => c
+		.None => {
+			MacRelease(api, .Some(pf))
+			return .None
+		}
+	}
+	// SAFETY: Initializes `NSOpenGLContext` with valid pixel format object.
+	let ctx = match unsafe { msgInitFmt.Call(ctxAlloc, selInitFmt, pf, .None) } {
+		.Some(c) => c
+		.None => {
+			MacRelease(api, .Some(ctxAlloc))
+			MacRelease(api, .Some(pf))
+			return .None
+		}
+	}
+	MacRelease(api, .Some(pf))
+	if let .Some(selSetView) = MacSel(api, "setView:") {
+		// SAFETY: Attaches live `NSView*` to `NSOpenGLContext*`.
+		unsafe {
+			msgVoid1.Call(ctx, selSetView, view)
+		}
+	}
+	if let .Some(selMakeCur) = MacSel(api, "makeCurrentContext") {
+		// SAFETY: Activates the newly created `NSOpenGLContext*` on this thread.
+		unsafe {
+			msgVoid0.Call(ctx, selMakeCur)
+		}
+	}
+	.Some(ctx)
+}
+
+fun MacQueryScale(api: MacWindowApi, win: ?*ffi.CVoid) -> F64 {
+	let w = match win {
+		.Some(p) => p
+		.None => return 1.0
+	}
+	if let .Some(sel) = MacSel(api, "backingScaleFactor") {
+		let msgF64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> F64]()
+		// SAFETY: `backingScaleFactor` returns scalar `CGFloat` (`F64`), avoiding struct-return ABI issues.
+		let s = unsafe { msgF64.Call(w, sel) }
+		if IsFinitePositiveScale(s) {
+			return s
+		}
+	}
+	1.0
+}
+
+fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
+	let api = try LoadMacWindowApi()
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+	_ = MacEnsureAppReady(api)
+	let winCls = match MacClass(api, "NSWindow") {
+		.Some(c) => c
+		.None => return .Err(WindowError.New(.WindowCreateFailed, "missing NSWindow class"))
+	}
+	let selAlloc = match MacSel(api, "alloc") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel alloc"))
+	}
+	let selInit = match MacSel(api, "initWithContentRect:styleMask:backing:defer:") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel initWithContentRect:styleMask:backing:defer:"))
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	let msgVoidU8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, U8) -> Unit]()
+	let msgInitWin = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64, F64, F64, U64, U64, U8) -> ?*ffi.CVoid]()
+
+	let styleMask: U64 = if cfg.frameless {
+		if cfg.resizable {
+			NS_STYLE_BORDERLESS | NS_STYLE_RESIZABLE_BIT
+		} else {
+			NS_STYLE_BORDERLESS
+		}
+	} else {
+		if cfg.resizable {
+			NS_STYLE_RESIZABLE
+		} else {
+			NS_STYLE_FIXED
+		}
+	}
+	// SAFETY: Non-variadic `objc_msgSend` matches `+[NSWindow alloc]`.
+	let winAlloc = match unsafe { msg0.Call(winCls, selAlloc) } {
+		.Some(p) => p
+		.None => return .Err(WindowError.New(.WindowCreateFailed, "NSWindow alloc returned nil"))
+	}
+	// SAFETY: `CGRect` is flattened into 4 `F64` args (`d0..d3`) per Apple AAPCS64.
+	let win = match unsafe {
+		msgInitWin.Call(
+			winAlloc,
+			selInit,
+			0.0,
+			0.0,
+			cfg.width as F64,
+			cfg.height as F64,
+			styleMask,
+			NS_BACKING_BUFFERED,
+			0u8
+		)
+	} {
+		.Some(w) => w
+		.None => {
+			MacRelease(api, .Some(winAlloc))
+			return .Err(WindowError.New(.WindowCreateFailed, "NSWindow init returned nil"))
+		}
+	}
+	if let .Some(selRelOnClose) = MacSel(api, "setReleasedWhenClosed:") {
+		// SAFETY: Disable release-on-close so `PlatformCloseWindow` owns deterministic release.
+		unsafe {
+			msgVoidU8.Call(win, selRelOnClose, 0u8)
+		}
+	}
+	if let .Some(selTitle) = MacSel(api, "setTitle:") {
+		if let .Some(nsTitle) = MacNSString(api, cfg.title) {
+			// SAFETY: `win` and `nsTitle` are valid Cocoa objects.
+			unsafe {
+				msgVoid1.Call(win, selTitle, .Some(nsTitle))
+			}
+		}
+	}
+	var contentView: ?*ffi.CVoid = .None
+	if let .Some(selCv) = MacSel(api, "contentView") {
+		// SAFETY: Queries `[window contentView]`.
+		contentView = unsafe { msg0.Call(win, selCv) }
+	}
+	var layer: ?*ffi.CVoid = .None
+	if let .Some(cv) = contentView {
+		if let .Some(selWants) = MacSel(api, "setWantsLayer:") {
+			// SAFETY: Enables layer-backing for `CGImage` software presentation.
+			unsafe {
+				msgVoidU8.Call(cv, selWants, 1u8)
+			}
+		}
+		if let .Some(selLayer) = MacSel(api, "layer") {
+			// SAFETY: Retrieves `CALayer*` owned by `contentView`.
+			layer = unsafe { msg0.Call(cv, selLayer) }
+		}
+	}
+	var glCtx: ?*ffi.CVoid = .None
+	if cfg.enableGlContext {
+		if let .Some(cv) = contentView {
+			glCtx = MacCreateGlContext(api, cv)
+		}
+		if glCtx == .None {
+			MacRelease(api, .Some(win))
+			return .Err(WindowError.New(.ContextCreateFailed, "failed to create NSOpenGLContext"))
+		}
+	}
+	let csCreateFn = api.cgColorSpaceCreateDeviceRGB.AsFunc[() -> ?*ffi.CVoid]()
+	// SAFETY: Creates retained RGB color space released in `PlatformCloseWindow`.
+	let colorSpace = unsafe { csCreateFn.Call() }
+	if let .Some(selCenter) = MacSel(api, "center") {
+		// SAFETY: Centers window on screen.
+		unsafe {
+			msgVoid0.Call(win, selCenter)
+		}
+	}
+	if cfg.visible {
+		if let .Some(selShow) = MacSel(api, "makeKeyAndOrderFront:") {
+			// SAFETY: Orders window front and makes it key.
+			unsafe {
+				msgVoid1.Call(win, selShow, .None)
+			}
+		}
+	}
+	let scale = MacQueryScale(api, .Some(win))
+	let handle = NativeSurfaceHandle{
+		backend: .MacOSCocoa
+		windowHandle: win as USize
+		displayOrView: match contentView {
+			.Some(v) => v as USize
+			.None => 0usize
+		}
+		layerHandle: match layer {
+			.Some(l) => l as USize
+			.None => 0usize
+		}
+		glContextHandle: match glCtx {
+			.Some(g) => g as USize
+			.None => 0usize
+		}
+	}
+	.Ok(PlatformOpenResult{
+		backend: NativeBackend{
+			api: api
+			window: .Some(win)
+			contentView: contentView
+			layer: layer
+			glContext: glCtx
+			colorSpace: colorSpace
+			lastWidth: cfg.width
+			lastHeight: cfg.height
+			lastScale: scale
+			wasVisible: cfg.visible
+			emittedClose: false
+		}
+		handle: handle
+		scale: scale
+	})
+}

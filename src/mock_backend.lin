@@ -1,0 +1,101 @@
+//! Deterministic in-memory `MockWindow` backend for headless tests, stress tests, and CI.
+
+struct MockWindowState {
+	events: List[WindowEvent]
+	failPoll: ?WindowErrorKind
+	failPresent: ?WindowErrorKind
+	presentCount: I64
+	lastWidth: I32
+	lastHeight: I32
+	lastFrame: List[U8]
+}
+
+fun NewMockState() -> ^MockWindowState {
+	box MockWindowState{
+		events: List[WindowEvent].New()
+		failPoll: .None
+		failPresent: .None
+		presentCount: 0
+		lastWidth: 0 as I32
+		lastHeight: 0 as I32
+		lastFrame: List[U8].New()
+	}
+}
+
+fun MockInjectEvent(m: ^MockWindowState, ev: WindowEvent) {
+	m.events.Push(ev)
+}
+
+fun MockSetFailNext(m: ^MockWindowState, op: String, kind: WindowErrorKind) -> Unit ! WindowError {
+	if op == "poll" {
+		m.failPoll = .Some(kind)
+		return .Ok(.())
+	}
+	if op == "present" {
+		m.failPresent = .Some(kind)
+		return .Ok(.())
+	}
+	.Err(WindowError.New(.InvalidArgument, "unknown mock fail-injection op: " + op))
+}
+
+fun MockDrainEvents(m: ^MockWindowState, maxEventsPerPoll: I64) -> List[WindowEvent] ! WindowError {
+	if let .Some(kind) = m.failPoll {
+		m.failPoll = .None
+		return .Err(WindowError.New(kind, "mock fault injected for PollEvents"))
+	}
+	let total = m.events.Len()
+	if total == 0 {
+		return .Ok(List[WindowEvent].New())
+	}
+	let cap = if total > maxEventsPerPoll {
+		maxEventsPerPoll
+	} else {
+		total
+	}
+	var out: List[WindowEvent] = List[WindowEvent].WithCapacity(if total > maxEventsPerPoll {
+		cap + 1
+	} else {
+		cap
+	})
+	var i: I64 = 0
+	for i < cap {
+		out.Push(m.events[i])
+		i += 1
+	}
+	if total > maxEventsPerPoll {
+		out.Push(WindowEvent.EventsDropped{ count: total - maxEventsPerPoll })
+	}
+	m.events.Clear()
+	.Ok(out)
+}
+
+fun MockPresentRgba(
+	m: ^MockWindowState,
+	pixels: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	tightBytes: I64
+) -> Unit ! WindowError {
+	if let .Some(kind) = m.failPresent {
+		m.failPresent = .None
+		return .Err(WindowError.New(kind, "mock fault injected for PresentRgba"))
+	}
+	// Keep the last tight RGBA frame snapshot so tests can verify pixel integrity without reallocating steady-state.
+	if m.lastWidth != width || m.lastHeight != height || m.lastFrame.Len() < tightBytes {
+		m.lastFrame.Clear()
+		EnsureByteListLen(var m.lastFrame, tightBytes)
+	}
+	PackRgbaTightInto(pixels, width, height, strideBytes, var m.lastFrame)
+	m.lastWidth = width
+	m.lastHeight = height
+	m.presentCount += 1
+	.Ok(.())
+}
+
+fun MockClear(m: ^MockWindowState) {
+	m.events.Clear()
+	m.lastFrame.Clear()
+	m.failPoll = .None
+	m.failPresent = .None
+}

@@ -1,0 +1,91 @@
+//! Structured errors and `dynload` error mapping for `window`.
+
+import dynload
+
+/// Structured error classification for `window`.
+pub enum WindowErrorKind {
+	InvalidConfig
+	InvalidArgument
+	LibraryNotFound
+	SymbolNotFound
+	WindowCreateFailed
+	ContextCreateFailed
+	PresentFailed
+	SurfaceBoundsExceeded
+	Closed
+	UnsupportedPlatform
+}
+
+def WindowErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid config"
+			.InvalidArgument => "invalid argument"
+			.LibraryNotFound => "library not found"
+			.SymbolNotFound => "symbol not found"
+			.WindowCreateFailed => "window create failed"
+			.ContextCreateFailed => "context create failed"
+			.PresentFailed => "present failed"
+			.SurfaceBoundsExceeded => "surface bounds exceeded"
+			.Closed => "window closed"
+			.UnsupportedPlatform => "unsupported platform"
+		}
+	}
+}
+
+/// Structured error returned by `window` APIs.
+pub struct WindowError {
+	pub kind: WindowErrorKind
+	pub code: I32 = 0 as I32
+	pub message: String
+}
+
+def WindowError {
+	/// Constructs a `WindowError` with `code = 0`.
+	pub fun New(kind: WindowErrorKind, message: String) -> WindowError {
+		WindowError{ kind: kind; code: 0 as I32; message: message }
+	}
+
+	/// Constructs a `WindowError` carrying a platform/OS status code.
+	pub fun WithCode(kind: WindowErrorKind, code: I32, message: String) -> WindowError {
+		WindowError{ kind: kind; code: code; message: message }
+	}
+}
+
+def WindowError: ToString {
+	pub fun ToString(self) -> String {
+		if self.code != 0 as I32 {
+			if self.message.Len() == 0 {
+				return self.kind.ToString() + " (code=" + self.code.ToString() + ")"
+			}
+			return self.kind.ToString() + " (code=" + self.code.ToString() + "): " + self.message
+		}
+		if self.message.Len() == 0 {
+			return self.kind.ToString()
+		}
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+fun MapDynError(err: dynload.DynError) -> WindowError {
+	match err.kind {
+		.InvalidPath => WindowError.New(.InvalidArgument, err.message)
+		.InvalidSymbol => WindowError.New(.InvalidArgument, err.message)
+		.OpenFailed => WindowError.New(.LibraryNotFound, err.message)
+		.NoCandidates => WindowError.New(.LibraryNotFound, err.message)
+		.SymbolNotFound => WindowError.New(.SymbolNotFound, err.message)
+		.Closed => WindowError.New(.Closed, err.message)
+	}
+}
+
+fun HasNulByte(s: String) -> Bool {
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}

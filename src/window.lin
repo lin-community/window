@@ -1,0 +1,344 @@
+//! Public `Window` facade managing shared lifecycle state, validation, and platform dispatch.
+
+import dynload
+
+struct WindowState {
+	lock: dynload.LoaderLock
+	closed: Bool
+	isMock: Bool
+	width: I32
+	height: I32
+	scale: F64
+	maxEventsPerPoll: I64
+	maxPixelsBytes: I64
+	handle: NativeSurfaceHandle
+	mock: ?^MockWindowState
+	native: ?NativeBackend
+	scratch: List[U8]
+	u32Scratch: List[U8]
+}
+
+/// Shared-ownership handle to an open native or mock window.
+/// Value copies refer to the same lifecycle state; `Close` is idempotent.
+pub struct Window {
+	state: ^WindowState
+}
+
+def Window {
+	/// Opens a real OS window using dynamic loading (zero third-party C DLLs).
+	pub fun Open(cfg: WindowConfig) -> Window ! WindowError {
+		try cfg.Validate()
+		let opened = try PlatformOpenWindow(cfg)
+		let st = box WindowState{
+			lock: dynload.LoaderLock.New()
+			closed: false
+			isMock: false
+			width: cfg.width
+			height: cfg.height
+			scale: opened.scale
+			maxEventsPerPoll: cfg.maxEventsPerPoll
+			maxPixelsBytes: cfg.maxPixelsBytes
+			handle: opened.handle
+			mock: .None
+			native: .Some(opened.backend)
+			scratch: List[U8].New()
+			u32Scratch: List[U8].New()
+		}
+		.Ok(Window{ state: st })
+	}
+
+	/// Opens a deterministic in-memory mock window for headless tests and CI.
+	pub fun OpenMock(cfg: WindowConfig) -> Window ! WindowError {
+		try cfg.Validate()
+		let mockHandle = NativeSurfaceHandle{
+			backend: .Mock
+			windowHandle: 1usize
+			displayOrView: 1usize
+			layerHandle: 0usize
+			glContextHandle: if cfg.enableGlContext { 1usize } else { 0usize }
+		}
+		let st = box WindowState{
+			lock: dynload.LoaderLock.New()
+			closed: false
+			isMock: true
+			width: cfg.width
+			height: cfg.height
+			scale: 1.0
+			maxEventsPerPoll: cfg.maxEventsPerPoll
+			maxPixelsBytes: cfg.maxPixelsBytes
+			handle: mockHandle
+			mock: .Some(NewMockState())
+			native: .None
+			scratch: List[U8].New()
+			u32Scratch: List[U8].New()
+		}
+		.Ok(Window{ state: st })
+	}
+
+	/// Drains pending OS or mock events (capped at `cfg.maxEventsPerPoll`).
+	/// Returns `.Err(.Closed)` if called after `Close`.
+	pub fun PollEvents(var self) -> List[WindowEvent] ! WindowError {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		var out: List[WindowEvent] = []
+		if st.isMock {
+			let m = match st.mock {
+				.Some(ptr) => ptr
+				.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+			}
+			out = try MockDrainEvents(m, st.maxEventsPerPoll)
+		} else {
+			var nb = match st.native {
+				.Some(b) => b
+				.None => return .Err(WindowError.New(.Closed, "native window backend missing"))
+			}
+			let res = PlatformPollEvents(var nb, st.maxEventsPerPoll, var out)
+			st.native = .Some(nb)
+			try res
+			st.scale = PlatformScaleFactor(nb)
+		}
+		// Keep cached logical size and scale synchronized with normalized events.
+		var i: I64 = 0
+		for i < out.Len() {
+			match out[i] {
+				.Resized{ width; height } => {
+					if width > 0 as I32 && height > 0 as I32 {
+						st.width = width
+						st.height = height
+					}
+				}
+				.ScaleChanged{ scale } => {
+					if IsFinitePositiveScale(scale) {
+						st.scale = scale
+					}
+				}
+				_ => {}
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Presents a top-down `RGBA8888` pixel buffer (byte order `[R, G, B, A]`, straight alpha).
+	/// `strideBytes` must be `>= width * 4` and satisfy `(height - 1) * strideBytes + width * 4 <= pixels.Len()`.
+	pub fun PresentRgba(var self, pixels: Slice[U8], width: I32, height: I32, strideBytes: I32) -> Unit ! WindowError {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		let tightBytes = try ValidateRgbaBounds(pixels.Len(), width, height, strideBytes, st.maxPixelsBytes)
+		if st.isMock {
+			let m = match st.mock {
+				.Some(ptr) => ptr
+				.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+			}
+			return MockPresentRgba(m, pixels, width, height, strideBytes, tightBytes)
+		}
+		var nb = match st.native {
+			.Some(b) => b
+			.None => return .Err(WindowError.New(.Closed, "native window backend missing"))
+		}
+		let res = PlatformPresentRgba(var nb, pixels, width, height, strideBytes, var st.scratch)
+		st.native = .Some(nb)
+		res
+	}
+
+	/// Convenience helper presenting packed `U32` `0xRRGGBBAA` pixels (row stride = `width * 4`).
+	pub fun PresentRgbaU32(var self, pixels: Slice[U32], width: I32, height: I32) -> Unit ! WindowError {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		try UnpackRgbaU32Into(pixels, width, height, st.maxPixelsBytes, var st.u32Scratch)
+		let tightBytes = width as I64 * height as I64 * 4
+		let strideBytes = width * 4 as I32
+		let tightSlice = st.u32Scratch.AsSlice()[0..tightBytes]
+		if st.isMock {
+			let m = match st.mock {
+				.Some(ptr) => ptr
+				.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+			}
+			return MockPresentRgba(m, tightSlice, width, height, strideBytes, tightBytes)
+		}
+		var nb = match st.native {
+			.Some(b) => b
+			.None => return .Err(WindowError.New(.Closed, "native window backend missing"))
+		}
+		let res = PlatformPresentRgba(var nb, tightSlice, width, height, strideBytes, var st.scratch)
+		st.native = .Some(nb)
+		res
+	}
+
+	/// Returns the platform-native handle snapshot, or an empty invalid handle after `Close`.
+	pub fun NativeHandle(self) -> NativeSurfaceHandle {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return NativeSurfaceHandle.Empty()
+		}
+		st.handle
+	}
+
+	/// Returns the backing DPI scale factor (`>= 1.0`; returns `1.0` after `Close` or on mock default).
+	pub fun ScaleFactor(self) -> F64 {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return 1.0
+		}
+		if !st.isMock {
+			if let .Some(nb) = st.native {
+				let s = PlatformScaleFactor(nb)
+				if IsFinitePositiveScale(s) {
+					return s
+				}
+			}
+		}
+		st.scale
+	}
+
+	/// Idempotently destroys the native window/context and marks all copies closed.
+	/// Does NOT `dlclose` OS system libraries managed by `dynload.SafeRegistry`.
+	pub fun Close(var self) {
+		let st = self.state
+		var nativeToClose: ?NativeBackend = .None
+		var mockToClear: ?^MockWindowState = .None
+		st.lock.Acquire()
+		if !st.closed {
+			st.closed = true
+			st.handle = NativeSurfaceHandle.Empty()
+			st.scale = 1.0
+			nativeToClose = st.native
+			st.native = .None
+			mockToClear = st.mock
+			st.mock = .None
+			st.scratch.Clear()
+			st.u32Scratch.Clear()
+		}
+		st.lock.Release()
+		if let .Some(m) = mockToClear {
+			MockClear(m)
+		}
+		if let .Some(nb0) = nativeToClose {
+			var nb = nb0
+			PlatformCloseWindow(var nb)
+		}
+	}
+
+	/// Returns `true` if `Close` has been called on this window or any copy.
+	pub fun IsClosed(self) -> Bool {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		st.closed
+	}
+
+	/// Returns current logical `(width, height)`.
+	pub fun Size(self) -> struct(I32, I32) {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		.(st.width, st.height)
+	}
+
+	/// Injects synthetic events into a mock window (returns `.InvalidArgument` on native windows).
+	pub fun InjectMockEvent(var self, ev: WindowEvent) -> Unit ! WindowError {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		if !st.isMock {
+			return .Err(WindowError.New(.InvalidArgument, "InjectMockEvent is only supported on mock windows"))
+		}
+		let m = match st.mock {
+			.Some(ptr) => ptr
+			.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+		}
+		MockInjectEvent(m, ev)
+		.Ok(.())
+	}
+
+	/// Sets the mock window scale factor (returns `.InvalidArgument` on native windows).
+	pub fun SetMockScaleFactor(var self, scale: F64) -> Unit ! WindowError {
+		if !IsFinitePositiveScale(scale) {
+			return .Err(WindowError.New(.InvalidArgument, "scale factor must be finite and in (0, 16]"))
+		}
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		if !st.isMock {
+			return .Err(WindowError.New(.InvalidArgument, "SetMockScaleFactor is only supported on mock windows"))
+		}
+		st.scale = scale
+		.Ok(.())
+	}
+
+	/// Configures mock failure injection for `PresentRgba` (`"present"`) or `PollEvents` (`"poll"`).
+	pub fun SetMockFailNext(var self, op: String, kind: WindowErrorKind) -> Unit ! WindowError {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		if !st.isMock {
+			return .Err(WindowError.New(.InvalidArgument, "SetMockFailNext is only supported on mock windows"))
+		}
+		let m = match st.mock {
+			.Some(ptr) => ptr
+			.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+		}
+		MockSetFailNext(m, op, kind)
+	}
+
+	/// Returns total successful `PresentRgba` calls recorded on a mock window (`0` on native).
+	pub fun MockPresentCount(self) -> I64 {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if !st.isMock {
+			return 0
+		}
+		match st.mock {
+			.Some(m) => m.presentCount
+			.None => 0
+		}
+	}
+}

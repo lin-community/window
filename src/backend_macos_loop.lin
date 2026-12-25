@@ -1,0 +1,335 @@
+//! macOS Cocoa event polling, `CGImage` software presentation, scale factor, and teardown.
+//! Split from `backend_macos.lin` to keep every non-test file under 600 lines.
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.ffi
+import core.mem
+import std.alloc
+
+fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
+	let api = b.api
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+	let app = match MacEnsureAppReady(api) {
+		.Some(a) => a
+		.None => return .Ok(.())
+	}
+	let dateCls = match MacClass(api, "NSDate") {
+		.Some(c) => c
+		.None => return .Ok(.())
+	}
+	let selDate = match MacSel(api, "dateWithTimeIntervalSinceNow:") {
+		.Some(s) => s
+		.None => return .Ok(.())
+	}
+	let selNext = match MacSel(api, "nextEventMatchingMask:untilDate:inMode:dequeue:") {
+		.Some(s) => s
+		.None => return .Ok(.())
+	}
+	let selSend = match MacSel(api, "sendEvent:") {
+		.Some(s) => s
+		.None => return .Ok(.())
+	}
+	let selType = match MacSel(api, "type") {
+		.Some(s) => s
+		.None => return .Ok(.())
+	}
+	let mode = match MacNSString(api, "kCFRunLoopDefaultMode") {
+		.Some(m) => m
+		.None => return .Ok(.())
+	}
+	let msgDate = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64) -> ?*ffi.CVoid]()
+	let msgNext = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, U64, ?*ffi.CVoid, *ffi.CVoid, U8) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgU64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U64]()
+	let msgU16 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U16]()
+	let msgU8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U8]()
+	let msgI64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I64]()
+	let msgF64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> F64]()
+
+	let selKeyCode = MacSel(api, "keyCode")
+	let selRepeat = MacSel(api, "isARepeat")
+	let selScrollX = MacSel(api, "scrollingDeltaX")
+	let selScrollY = MacSel(api, "scrollingDeltaY")
+	let selBtnNum = MacSel(api, "buttonNumber")
+
+	var count: I64 = 0
+	var dropped: I64 = 0
+	for {
+		// SAFETY: Non-blocking `untilDate` (`0.0s`) polls pending Cocoa events.
+		let untilDate = unsafe { msgDate.Call(dateCls, selDate, 0.0) }
+		let ev = match unsafe {
+			msgNext.Call(app, selNext, NS_EVENT_MASK_ANY, untilDate, mode, 1u8)
+		} {
+			.Some(e) => e
+			.None => break
+		}
+		// SAFETY: Forward event to `NSApplication` and inspect normalized type.
+		let evType = unsafe { msgU64.Call(ev, selType) }
+		unsafe {
+			msgVoid1.Call(app, selSend, ev)
+		}
+		var mapped: ?WindowEvent = .None
+		if evType == NS_EV_KEY_DOWN {
+			let kc = match selKeyCode {
+				// SAFETY: `ev` is a live key-down `NSEvent*`; `keyCode` returns scalar `U16`.
+				.Some(s) => MapMacKeyCode(unsafe { msgU16.Call(ev, s) })
+				.None => KeyCode.Unknown
+			}
+			let rep = match selRepeat {
+				// SAFETY: `ev` is a live key-down `NSEvent*`; `isARepeat` returns `BOOL` (`U8 != 0u8`).
+				.Some(s) => unsafe { msgU8.Call(ev, s) != 0u8 }
+				.None => false
+			}
+			mapped = .Some(WindowEvent.KeyDown{ key: kc; repeat: rep })
+		} else if evType == NS_EV_KEY_UP {
+			let kc = match selKeyCode {
+				// SAFETY: `ev` is a live key-up `NSEvent*`; `keyCode` returns scalar `U16`.
+				.Some(s) => MapMacKeyCode(unsafe { msgU16.Call(ev, s) })
+				.None => KeyCode.Unknown
+			}
+			mapped = .Some(WindowEvent.KeyUp{ key: kc })
+		} else if evType == NS_EV_SCROLL_WHEEL {
+			let dx = match selScrollX {
+				// SAFETY: `ev` is a live scroll-wheel `NSEvent*`; returns scalar `CGFloat` (`F64`).
+				.Some(s) => unsafe { msgF64.Call(ev, s) }
+				.None => 0.0
+			}
+			let dy = match selScrollY {
+				// SAFETY: `ev` is a live scroll-wheel `NSEvent*`; returns scalar `CGFloat` (`F64`).
+				.Some(s) => unsafe { msgF64.Call(ev, s) }
+				.None => 0.0
+			}
+			mapped = .Some(WindowEvent.MouseWheel{ deltaX: dx; deltaY: dy })
+		} else if evType == NS_EV_LEFT_DOWN {
+			mapped = .Some(WindowEvent.MouseDown{ button: .Left; x: 0.0; y: 0.0 })
+		} else if evType == NS_EV_LEFT_UP {
+			mapped = .Some(WindowEvent.MouseUp{ button: .Left; x: 0.0; y: 0.0 })
+		} else if evType == NS_EV_RIGHT_DOWN {
+			mapped = .Some(WindowEvent.MouseDown{ button: .Right; x: 0.0; y: 0.0 })
+		} else if evType == NS_EV_RIGHT_UP {
+			mapped = .Some(WindowEvent.MouseUp{ button: .Right; x: 0.0; y: 0.0 })
+		} else if evType == NS_EV_OTHER_DOWN || evType == NS_EV_OTHER_UP {
+			let bn = match selBtnNum {
+				// SAFETY: `ev` is a live other-mouse `NSEvent*`; returns scalar `NSInteger`.
+				.Some(s) => unsafe { msgI64.Call(ev, s) }
+				.None => 2
+			}
+			let mb: MouseButton = if bn == 2 {
+				.Middle
+			} else if bn == 3 {
+				.X1
+			} else if bn == 4 {
+				.X2
+			} else {
+				.Unknown(bn as U32)
+			}
+			mapped = .Some(if evType == NS_EV_OTHER_DOWN {
+				WindowEvent.MouseDown{ button: mb; x: 0.0; y: 0.0 }
+			} else {
+				WindowEvent.MouseUp{ button: mb; x: 0.0; y: 0.0 }
+			})
+		} else if evType == NS_EV_MOUSE_MOVED || evType == NS_EV_LEFT_DRAGGED ||
+				evType == NS_EV_RIGHT_DRAGGED || evType == NS_EV_OTHER_DRAGGED {
+			mapped = .Some(WindowEvent.MouseMove{ x: 0.0; y: 0.0 })
+		}
+		if let .Some(me) = mapped {
+			if count < maxEvents {
+				out.Push(me)
+				count += 1
+			} else {
+				dropped += 1
+			}
+		}
+	}
+	if b.wasVisible && !b.emittedClose {
+		if let .Some(win) = b.window {
+			if let .Some(selVis) = MacSel(api, "isVisible") {
+				if let .Some(selMini) = MacSel(api, "isMiniaturized") {
+					// SAFETY: Queries scalar `BOOL` (`U8 != 0u8`) on live `NSWindow*`.
+					let vis = unsafe { msgU8.Call(win, selVis) != 0u8 }
+					let mini = unsafe { msgU8.Call(win, selMini) != 0u8 }
+					if !vis && !mini {
+						b.emittedClose = true
+						if count < maxEvents {
+							out.Push(WindowEvent.CloseRequested)
+							count += 1
+						} else {
+							dropped += 1
+						}
+					}
+				}
+			}
+		}
+	}
+	let newScale = MacQueryScale(api, b.window)
+	if newScale != b.lastScale {
+		b.lastScale = newScale
+		if count < maxEvents {
+			out.Push(WindowEvent.ScaleChanged{ scale: newScale })
+			count += 1
+		} else {
+			dropped += 1
+		}
+	}
+	if dropped > 0 {
+		out.Push(WindowEvent.EventsDropped{ count: dropped })
+	}
+	.Ok(.())
+}
+
+fun PlatformPresentRgba(
+	var b: NativeBackend,
+	pixels: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	var scratch: List[U8]
+) -> Unit ! WindowError {
+	let api = b.api
+	let layer = match b.layer {
+		.Some(l) => l
+		.None => return .Err(WindowError.New(.PresentFailed, "macOS CALayer is unavailable"))
+	}
+	let cs = match b.colorSpace {
+		.Some(c) => c
+		.None => return .Err(WindowError.New(.PresentFailed, "CoreGraphics RGB color space is unavailable"))
+	}
+	let w = width as I64
+	let h = height as I64
+	let rowBytes = w * 4
+	let tightBytes = rowBytes * h
+	// SAFETY: Allocates unmanaged `tightBytes` buffer transferred to `CGDataProvider` and freed by `MacFreePixelBuffer`.
+	let copyPtr = match unsafe { alloc.TryAlloc[U8](tightBytes) } {
+		.Some(p) => p
+		.None => return .Err(WindowError.New(.PresentFailed, "failed to allocate CGImage pixel copy"))
+	}
+	if strideBytes as I64 == rowBytes {
+		fixed (pixels) {
+			// SAFETY: `pixels.Len() >= tightBytes` validated by caller; `copyPtr` holds `tightBytes`.
+			unsafe {
+				mem.Copy(copyPtr, pixels.AsPtr(), tightBytes)
+			}
+		}
+	} else {
+		PackRgbaTightInto(pixels, width, height, strideBytes, var scratch)
+		fixed (scratch) {
+			// SAFETY: `scratch.Len() >= tightBytes` after `PackRgbaTightInto`; `copyPtr` holds `tightBytes`.
+			unsafe {
+				mem.Copy(copyPtr, scratch.AsPtr(), tightBytes)
+			}
+		}
+	}
+	let dpCreate = api.cgDataProviderCreateWithData.AsFunc[(?*ffi.CVoid, *ffi.CVoid, USize, ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, USize) -> Unit]) -> ?*ffi.CVoid]()
+	let dpRelease = api.cgDataProviderRelease.AsFunc[(*ffi.CVoid) -> Unit]()
+	let imgCreate = api.cgImageCreate.AsFunc[(USize, USize, USize, USize, USize, *ffi.CVoid, U32, *ffi.CVoid, ?*F64, U8, I32) -> ?*ffi.CVoid]()
+	let imgRelease = api.cgImageRelease.AsFunc[(*ffi.CVoid) -> Unit]()
+	let releaseCb = ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, USize) -> Unit].Of(MacFreePixelBuffer)
+	// SAFETY: `copyPtr` ownership transfers to `CGDataProvider` on success, freed by `MacFreePixelBuffer`.
+	let provider = match unsafe {
+		dpCreate.Call(.None, copyPtr as *ffi.CVoid, tightBytes as USize, releaseCb)
+	} {
+		.Some(dp) => dp
+		.None => {
+			// SAFETY: Provider creation failed before taking ownership of `copyPtr`.
+			unsafe {
+				alloc.Free(copyPtr)
+			}
+			return .Err(WindowError.New(.PresentFailed, "CGDataProviderCreateWithData returned null"))
+		}
+	}
+	// SAFETY: Creates `CGImageRef` with exact `RGBA8888` straight alpha byte layout.
+	let img = unsafe {
+		imgCreate.Call(
+			w as USize,
+			h as USize,
+			8usize,
+			32usize,
+			rowBytes as USize,
+			cs,
+			CG_BITMAP_RGBA8888,
+			provider,
+			.None,
+			0u8,
+			CG_RENDERING_INTENT_DEFAULT
+		)
+	}
+	// SAFETY: `CGImageCreate` retains `provider` if non-null; release our ref unconditionally.
+	unsafe {
+		dpRelease.Call(provider)
+	}
+	let cgImg = match img {
+		.Some(ci) => ci
+		.None => return .Err(WindowError.New(.PresentFailed, "CGImageCreate returned null"))
+	}
+	let pool = MacPoolBegin(api)
+	if let .Some(selSetContents) = MacSel(api, "setContents:") {
+		let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+		// SAFETY: Assigns `CGImageRef` to `CALayer.contents`; layer retains it.
+		unsafe {
+			msgVoid1.Call(layer, selSetContents, cgImg)
+		}
+	}
+	// SAFETY: Release our `CGImageRef` reference after `CALayer` retains it.
+	unsafe {
+		imgRelease.Call(cgImg)
+	}
+	MacPoolDrain(api, pool)
+	b.lastWidth = width
+	b.lastHeight = height
+	.Ok(.())
+}
+
+fun PlatformScaleFactor(b: NativeBackend) -> F64 {
+	MacQueryScale(b.api, b.window)
+}
+
+fun PlatformCloseWindow(var b: NativeBackend) {
+	let api = b.api
+	let pool = MacPoolBegin(api)
+	if let .Some(glCtx) = b.glContext {
+		if let .Some(ctxCls) = MacClass(api, "NSOpenGLContext") {
+			if let .Some(selClear) = MacSel(api, "clearCurrentContext") {
+				let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+				// SAFETY: Clears current OpenGL context before releasing.
+				unsafe {
+					msgVoid0.Call(ctxCls, selClear)
+				}
+			}
+		}
+		MacRelease(api, .Some(glCtx))
+		b.glContext = .None
+	}
+	if let .Some(cs) = b.colorSpace {
+		let csRelease = api.cgColorSpaceRelease.AsFunc[(*ffi.CVoid) -> Unit]()
+		// SAFETY: `cs` was created once in `PlatformOpenWindow` and is released at most once.
+		unsafe {
+			csRelease.Call(cs)
+		}
+		b.colorSpace = .None
+	}
+	if let .Some(win) = b.window {
+		if let .Some(selOut) = MacSel(api, "orderOut:") {
+			let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+			// SAFETY: Removes window from screen before closing/releasing.
+			unsafe {
+				msgVoid1.Call(win, selOut, .None)
+			}
+		}
+		if let .Some(selClose) = MacSel(api, "close") {
+			let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+			// SAFETY: Closes live `NSWindow*` (with `releasedWhenClosed = NO`).
+			unsafe {
+				msgVoid0.Call(win, selClose)
+			}
+		}
+		MacRelease(api, .Some(win))
+		b.window = .None
+	}
+	b.contentView = .None
+	b.layer = .None
+	MacPoolDrain(api, pool)
+}

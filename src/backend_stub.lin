@@ -1,0 +1,50 @@
+//! Unsupported-target stub backend (wasm32 / js / bare).
+//! `Window.Open` returns `.Err(.UnsupportedPlatform)`; `Window.OpenMock` remains fully usable.
+
+@file:When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+
+struct NativeBackend {}
+
+struct PlatformOpenResult {
+	backend: NativeBackend
+	handle: NativeSurfaceHandle
+	scale: F64
+}
+
+fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
+	_ = cfg
+	.Err(WindowError.New(.UnsupportedPlatform, "native window backend is unsupported on this target"))
+}
+
+fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
+	_ = b
+	_ = maxEvents
+	_ = out
+	.Err(WindowError.New(.UnsupportedPlatform, "native window backend is unsupported on this target"))
+}
+
+fun PlatformPresentRgba(
+	var b: NativeBackend,
+	pixels: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	var scratch: List[U8]
+) -> Unit ! WindowError {
+	_ = b
+	_ = pixels
+	_ = width
+	_ = height
+	_ = strideBytes
+	_ = scratch
+	.Err(WindowError.New(.UnsupportedPlatform, "native window backend is unsupported on this target"))
+}
+
+fun PlatformScaleFactor(b: NativeBackend) -> F64 {
+	_ = b
+	1.0
+}
+
+fun PlatformCloseWindow(var b: NativeBackend) {
+	_ = b
+}

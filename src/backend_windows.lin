@@ -1,0 +1,591 @@
+//! Windows Win32 + GDI + optional WGL 3.3 Core backend (`user32.dll`, `gdi32.dll`, `kernel32.dll`, `opengl32.dll`).
+//!
+//! STATUS: **Experimental** — compile-checked against Lin 0.21.3 CI, pending real Windows desktop smoke verification.
+
+@file:When(BuildTarget.OS == .Windows)
+
+import core.atomic
+import core.ffi
+import dynload
+
+// Win32 window styles and messages
+const WS_OVERLAPPEDWINDOW: U32 = 0x00CF0000u32
+const WS_FIXED_WINDOW: U32 = 0x00CA0000u32
+const WS_POPUP: U32 = 0x80000000u32
+const CW_USEDEFAULT: I32 = -2147483648 as I32
+const SW_SHOW: I32 = 5 as I32
+const PM_REMOVE: U32 = 0x0001u32
+const CS_HREDRAW: U32 = 0x0002u32
+const CS_VREDRAW: U32 = 0x0001u32
+const CS_OWNDC: U32 = 0x0020u32
+const ERROR_CLASS_ALREADY_EXISTS: U32 = 1410u32
+
+const WM_DESTROY: U32 = 0x0002u32
+const WM_SIZE: U32 = 0x0005u32
+const WM_SETFOCUS: U32 = 0x0007u32
+const WM_KILLFOCUS: U32 = 0x0008u32
+const WM_CLOSE: U32 = 0x0010u32
+const WM_QUIT: U32 = 0x0012u32
+const WM_KEYDOWN: U32 = 0x0100u32
+const WM_KEYUP: U32 = 0x0101u32
+const WM_CHAR: U32 = 0x0102u32
+const WM_MOUSEMOVE: U32 = 0x0200u32
+const WM_LBUTTONDOWN: U32 = 0x0201u32
+const WM_LBUTTONUP: U32 = 0x0202u32
+const WM_RBUTTONDOWN: U32 = 0x0204u32
+const WM_RBUTTONUP: U32 = 0x0205u32
+const WM_MBUTTONDOWN: U32 = 0x0207u32
+const WM_MBUTTONUP: U32 = 0x0208u32
+const WM_MOUSEWHEEL: U32 = 0x020Au32
+const WM_MOUSEHWHEEL: U32 = 0x020Eu32
+const WM_DPICHANGED: U32 = 0x02E0u32
+
+// GDI / DIB constants
+const BI_RGB: U32 = 0u32
+const DIB_RGB_COLORS: U32 = 0u32
+const SRCCOPY: U32 = 0x00CC0020u32
+
+// PixelFormatDescriptor / WGL constants
+const PFD_DRAW_TO_WINDOW: U32 = 0x00000004u32
+const PFD_SUPPORT_OPENGL: U32 = 0x00000020u32
+const PFD_DOUBLEBUFFER: U32 = 0x00000001u32
+const PFD_TYPE_RGBA: U8 = 0u8
+const PFD_MAIN_PLANE: U8 = 0u8
+const WGL_CONTEXT_MAJOR_VERSION_ARB: I32 = 0x2091 as I32
+const WGL_CONTEXT_MINOR_VERSION_ARB: I32 = 0x2092 as I32
+const WGL_CONTEXT_PROFILE_MASK_ARB: I32 = 0x9126 as I32
+const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: I32 = 0x0001 as I32
+
+@ReprC
+struct WinPoint {
+	x: I32
+	y: I32
+}
+
+@ReprC
+struct WinMsg {
+	hwnd: ?*ffi.CVoid
+	message: U32
+	wParam: USize
+	lParam: ISize
+	time: U32
+	pt: WinPoint
+	lPrivate: U32
+}
+
+@ReprC
+struct WinWndClassExA {
+	cbSize: U32
+	style: U32
+	lpfnWndProc: ffi.CFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize]
+	cbClsExtra: I32
+	cbWndExtra: I32
+	hInstance: ?*ffi.CVoid
+	hIcon: ?*ffi.CVoid
+	hCursor: ?*ffi.CVoid
+	hbrBackground: ?*ffi.CVoid
+	lpszMenuName: ?*U8
+	lpszClassName: ?*U8
+	hIconSm: ?*ffi.CVoid
+}
+
+@ReprC
+struct WinBitmapInfoHeader {
+	biSize: U32
+	biWidth: I32
+	biHeight: I32
+	biPlanes: U16
+	biBitCount: U16
+	biCompression: U32
+	biSizeImage: U32
+	biXPelsPerMeter: I32
+	biYPelsPerMeter: I32
+	biClrUsed: U32
+	biClrImportant: U32
+}
+
+@ReprC
+struct WinBitmapInfo {
+	bmiHeader: WinBitmapInfoHeader
+	bmiColors0: U32
+}
+
+@ReprC
+struct WinPixelFormatDescriptor {
+	nSize: U16
+	nVersion: U16
+	dwFlags: U32
+	iPixelType: U8
+	cColorBits: U8
+	cRedBits: U8
+	cRedShift: U8
+	cGreenBits: U8
+	cGreenShift: U8
+	cBlueBits: U8
+	cBlueShift: U8
+	cAlphaBits: U8
+	cAlphaShift: U8
+	cAccumBits: U8
+	cAccumRedBits: U8
+	cAccumGreenBits: U8
+	cAccumBlueBits: U8
+	cAccumAlphaBits: U8
+	cDepthBits: U8
+	cStencilBits: U8
+	cAuxBuffers: U8
+	iLayerType: U8
+	bReserved: U8
+	dwLayerMask: U32
+	dwVisibleMask: U32
+	dwDamageMask: U32
+}
+
+struct Win32Api {
+	registerClassExA: dynload.DynSymbol
+	createWindowExA: dynload.DynSymbol
+	defWindowProcA: dynload.DynSymbol
+	showWindow: dynload.DynSymbol
+	destroyWindow: dynload.DynSymbol
+	getDc: dynload.DynSymbol
+	releaseDc: dynload.DynSymbol
+	peekMessageA: dynload.DynSymbol
+	translateMessage: dynload.DynSymbol
+	dispatchMessageA: dynload.DynSymbol
+	getDpiForWindow: ?dynload.DynSymbol
+	stretchDiBits: dynload.DynSymbol
+	choosePixelFormat: dynload.DynSymbol
+	setPixelFormat: dynload.DynSymbol
+	getModuleHandleA: dynload.DynSymbol
+	getLastError: dynload.DynSymbol
+	wglCreateContext: ?dynload.DynSymbol
+	wglDeleteContext: ?dynload.DynSymbol
+	wglMakeCurrent: ?dynload.DynSymbol
+	wglGetProcAddress: ?dynload.DynSymbol
+}
+
+struct NativeBackend {
+	api: Win32Api
+	hwnd: ?*ffi.CVoid
+	hdc: ?*ffi.CVoid
+	hInstance: ?*ffi.CVoid
+	hglrc: ?*ffi.CVoid
+	width: I32
+	height: I32
+	scale: F64
+}
+
+struct PlatformOpenResult {
+	backend: NativeBackend
+	handle: NativeSurfaceHandle
+	scale: F64
+}
+
+let gWinRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gWinRegSlot: Channel[dynload.SafeRegistry[Win32Api]] = Channel[dynload.SafeRegistry[Win32Api]].New(1)
+let gWinClassReady: atomic.Bool = atomic.Bool.New(false)
+let gWinDefProcAddr: atomic.U64 = atomic.U64.New(0u64)
+let gWinCloseRequested: atomic.Bool = atomic.Bool.New(false)
+
+fun WinOptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
+	match dynload.Sym(handle, name) {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+}
+
+fun GetWinRegistry() -> dynload.SafeRegistry[Win32Api] {
+	gWinRegLock.With(() => {
+		match gWinRegSlot.TryRecv() {
+			.Ok(reg) => {
+				_ = gWinRegSlot.TrySend(reg)
+				reg
+			}
+			_ => {
+				let reg = dynload.SafeRegistry[Win32Api].New()
+				_ = gWinRegSlot.TrySend(reg)
+				reg
+			}
+		}
+	})
+}
+
+fun ResolveWin32Api(user32: dynload.DynHandle, path: String) -> Win32Api ! dynload.DynError {
+	_ = path
+	let gdi32 = try dynload.Open("gdi32.dll")
+	let kernel32 = try dynload.Open("kernel32.dll")
+	var wglCreate: ?dynload.DynSymbol = .None
+	var wglDelete: ?dynload.DynSymbol = .None
+	var wglMakeCur: ?dynload.DynSymbol = .None
+	var wglGetProc: ?dynload.DynSymbol = .None
+	if let .Ok(gl32) = dynload.Open("opengl32.dll") {
+		wglCreate = WinOptSym(gl32, "wglCreateContext")
+		wglDelete = WinOptSym(gl32, "wglDeleteContext")
+		wglMakeCur = WinOptSym(gl32, "wglMakeCurrent")
+		wglGetProc = WinOptSym(gl32, "wglGetProcAddress")
+	}
+	let defProc = try dynload.Sym(user32, "DefWindowProcA")
+	let api = Win32Api{
+		registerClassExA: try dynload.Sym(user32, "RegisterClassExA")
+		createWindowExA: try dynload.Sym(user32, "CreateWindowExA")
+		defWindowProcA: defProc
+		showWindow: try dynload.Sym(user32, "ShowWindow")
+		destroyWindow: try dynload.Sym(user32, "DestroyWindow")
+		getDc: try dynload.Sym(user32, "GetDC")
+		releaseDc: try dynload.Sym(user32, "ReleaseDC")
+		peekMessageA: try dynload.Sym(user32, "PeekMessageA")
+		translateMessage: try dynload.Sym(user32, "TranslateMessage")
+		dispatchMessageA: try dynload.Sym(user32, "DispatchMessageA")
+		getDpiForWindow: WinOptSym(user32, "GetDpiForWindow")
+		stretchDiBits: try dynload.Sym(gdi32, "StretchDIBits")
+		choosePixelFormat: try dynload.Sym(gdi32, "ChoosePixelFormat")
+		setPixelFormat: try dynload.Sym(gdi32, "SetPixelFormat")
+		getModuleHandleA: try dynload.Sym(kernel32, "GetModuleHandleA")
+		getLastError: try dynload.Sym(kernel32, "GetLastError")
+		wglCreateContext: wglCreate
+		wglDeleteContext: wglDelete
+		wglMakeCurrent: wglMakeCur
+		wglGetProcAddress: wglGetProc
+	}
+	gWinDefProcAddr.Store(defProc.AsFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize]().Addr() as U64)
+	.Ok(api)
+}
+
+fun LoadWin32Api() -> Win32Api ! WindowError {
+	let reg = GetWinRegistry()
+	if let .Some(api) = reg.Current() {
+		return .Ok(api)
+	}
+	let cands: List[String] = ["user32.dll"]
+	match reg.LoadCandidates(cands, ResolveWin32Api) {
+		.Ok(api) => .Ok(api)
+		.Err(e) => .Err(MapDynError(e))
+	}
+}
+
+@NoGC
+fun LinWindowWndProc(hwnd: ?*ffi.CVoid, msg: U32, wParam: USize, lParam: ISize) -> ISize {
+	if msg == WM_CLOSE {
+		gWinCloseRequested.Store(true)
+		return 0 as ISize
+	}
+	if msg == WM_DESTROY {
+		return 0 as ISize
+	}
+	let addr = gWinDefProcAddr.Load()
+	if addr == 0u64 {
+		return 0 as ISize
+	}
+	let defFn = addr as USize as ffi.CFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize]
+	// SAFETY: `DefWindowProcA` address was resolved from `user32.dll` and remains mapped for process lifetime.
+	unsafe {
+		defFn.Call(hwnd, msg, wParam, lParam)
+	}
+}
+
+fun MapWinVk(vk: U64) -> KeyCode {
+	if vk >= 0x41u64 && vk <= 0x5Au64 {
+		match vk {
+			0x41u64 => return .A
+			0x42u64 => return .B
+			0x43u64 => return .C
+			0x44u64 => return .D
+			0x45u64 => return .E
+			0x46u64 => return .F
+			0x47u64 => return .G
+			0x48u64 => return .H
+			0x49u64 => return .I
+			0x4Au64 => return .J
+			0x4Bu64 => return .K
+			0x4Cu64 => return .L
+			0x4Du64 => return .M
+			0x4Eu64 => return .N
+			0x4Fu64 => return .O
+			0x50u64 => return .P
+			0x51u64 => return .Q
+			0x52u64 => return .R
+			0x53u64 => return .S
+			0x54u64 => return .T
+			0x55u64 => return .U
+			0x56u64 => return .V
+			0x57u64 => return .W
+			0x58u64 => return .X
+			0x59u64 => return .Y
+			_ => return .Z
+		}
+	}
+	match vk {
+		0x30u64 => .Num0
+		0x31u64 => .Num1
+		0x32u64 => .Num2
+		0x33u64 => .Num3
+		0x34u64 => .Num4
+		0x35u64 => .Num5
+		0x36u64 => .Num6
+		0x37u64 => .Num7
+		0x38u64 => .Num8
+		0x39u64 => .Num9
+		0x1Bu64 => .Escape
+		0x0Du64 => .Enter
+		0x20u64 => .Space
+		0x09u64 => .Tab
+		0x08u64 => .Backspace
+		0x2Eu64 => .Delete
+		0x2Du64 => .Insert
+		0x24u64 => .Home
+		0x23u64 => .End
+		0x21u64 => .PageUp
+		0x22u64 => .PageDown
+		0x26u64 => .Up
+		0x28u64 => .Down
+		0x25u64 => .Left
+		0x27u64 => .Right
+		0xA0u64 => .LeftShift
+		0xA1u64 => .RightShift
+		0xA2u64 => .LeftCtrl
+		0xA3u64 => .RightCtrl
+		0xA4u64 => .LeftAlt
+		0xA5u64 => .RightAlt
+		_ => .Unknown
+	}
+}
+
+fun WinQueryScale(api: Win32Api, hwnd: ?*ffi.CVoid) -> F64 {
+	let h = match hwnd {
+		.Some(p) => p
+		.None => return 1.0
+	}
+	if let .Some(sym) = api.getDpiForWindow {
+		let dpiFn = sym.AsFunc[(*ffi.CVoid) -> U32]()
+		// SAFETY: `GetDpiForWindow` takes a live `HWND` and returns scalar DPI (96 = 1.0x).
+		let dpi = unsafe { dpiFn.Call(h) }
+		if dpi > 0u32 {
+			let s = dpi as F64 / 96.0
+			if IsFinitePositiveScale(s) {
+				return s
+			}
+		}
+	}
+	1.0
+}
+
+fun WinCreateGlContext(api: Win32Api, hdc: *ffi.CVoid, cfg: WindowConfig) -> ?*ffi.CVoid {
+	let createSym = match api.wglCreateContext {
+		.Some(s) => s
+		.None => return .None
+	}
+	let makeCurSym = match api.wglMakeCurrent {
+		.Some(s) => s
+		.None => return .None
+	}
+	var pfd = WinPixelFormatDescriptor{
+		nSize: 40u16
+		nVersion: 1u16
+		dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+		iPixelType: PFD_TYPE_RGBA
+		cColorBits: 32u8
+		cRedBits: 0u8
+		cRedShift: 0u8
+		cGreenBits: 0u8
+		cGreenShift: 0u8
+		cBlueBits: 0u8
+		cBlueShift: 0u8
+		cAlphaBits: 8u8
+		cAlphaShift: 0u8
+		cAccumBits: 0u8
+		cAccumRedBits: 0u8
+		cAccumGreenBits: 0u8
+		cAccumBlueBits: 0u8
+		cAccumAlphaBits: 0u8
+		cDepthBits: 24u8
+		cStencilBits: 8u8
+		cAuxBuffers: 0u8
+		iLayerType: PFD_MAIN_PLANE
+		bReserved: 0u8
+		dwLayerMask: 0u32
+		dwVisibleMask: 0u32
+		dwDamageMask: 0u32
+	}
+	let chooseFn = api.choosePixelFormat.AsFunc[(*ffi.CVoid, *WinPixelFormatDescriptor) -> I32]()
+	let setFn = api.setPixelFormat.AsFunc[(*ffi.CVoid, I32, *WinPixelFormatDescriptor) -> I32]()
+	let createFn = createSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+	let makeCurFn = makeCurSym.AsFunc[(*ffi.CVoid, ?*ffi.CVoid) -> I32]()
+	// SAFETY: `hdc` and stack-allocated `@ReprC` `pfd` are valid for the synchronous GDI calls.
+	let fmt = unsafe { chooseFn.Call(hdc, &pfd) }
+	if fmt == 0 as I32 {
+		return .None
+	}
+	// SAFETY: Sets chosen pixel format on live `HDC` with stack-allocated `pfd`.
+	if unsafe { setFn.Call(hdc, fmt, &pfd) } == 0 as I32 {
+		return .None
+	}
+	// SAFETY: Creates legacy WGL context for live `HDC`.
+	let legacyCtx = match unsafe { createFn.Call(hdc) } {
+		.Some(c) => c
+		.None => return .None
+	}
+	// SAFETY: Activates legacy WGL context to query ARB extension function pointer.
+	if unsafe { makeCurFn.Call(hdc, .Some(legacyCtx)) } == 0 as I32 {
+		if let .Some(delSym) = api.wglDeleteContext {
+			let delFn = delSym.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Deletes legacy `HGLRC` on activation failure.
+			_ = unsafe { delFn.Call(legacyCtx) }
+		}
+		return .None
+	}
+	if let .Some(getProcSym) = api.wglGetProcAddress {
+		let getProcFn = getProcSym.AsFunc[(*U8) -> ?*ffi.CVoid]()
+		// SAFETY: Queries WGL extension entry point with NUL-terminated name while context is current.
+		let extPtr = WithCStringPtr("wglCreateContextAttribsARB", (cname) => unsafe { getProcFn.Call(cname) })
+		if let .Some(fnPtr) = extPtr {
+			let createAttribs = fnPtr as ffi.CFunc[(*ffi.CVoid, ?*ffi.CVoid, *I32) -> ?*ffi.CVoid]
+			var attribs: Array[I32, 7] = [
+				WGL_CONTEXT_MAJOR_VERSION_ARB, cfg.glMajor, WGL_CONTEXT_MINOR_VERSION_ARB,
+				cfg.glMinor, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+				0 as I32
+			]
+			// SAFETY: Upgrades legacy context to requested OpenGL Core Profile via WGL ARB extension.
+			if let .Some(coreCtx) = unsafe { createAttribs.Call(hdc, .None, attribs.AsPtr()) } {
+				_ = unsafe { makeCurFn.Call(hdc, .Some(coreCtx)) }
+				if let .Some(delSym) = api.wglDeleteContext {
+					let delFn = delSym.AsFunc[(*ffi.CVoid) -> I32]()
+					// SAFETY: Replaces and deletes the temporary legacy `HGLRC`.
+					_ = unsafe { delFn.Call(legacyCtx) }
+				}
+				return .Some(coreCtx)
+			}
+		}
+	}
+	.Some(legacyCtx)
+}
+
+fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
+	let api = try LoadWin32Api()
+	gWinCloseRequested.Store(false)
+	let getModFn = api.getModuleHandleA.AsFunc[(?*U8) -> ?*ffi.CVoid]()
+	// SAFETY: Passing null returns the current process `HINSTANCE`.
+	let hInst = unsafe { getModFn.Call(.None) }
+	let className = "LinCommunityWindowClass"
+	if !gWinClassReady.Load() {
+		let regFn = api.registerClassExA.AsFunc[(*WinWndClassExA) -> U16]()
+		let getErrFn = api.getLastError.AsFunc[() -> U32]()
+		let regOk = WithCStringI64(className, (cname) => {
+			var wc = WinWndClassExA{
+				cbSize: 80u32
+				style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC
+				lpfnWndProc: ffi.CFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize].Of(LinWindowWndProc)
+				cbClsExtra: 0 as I32
+				cbWndExtra: 0 as I32
+				hInstance: hInst
+				hIcon: .None
+				hCursor: .None
+				hbrBackground: .None
+				lpszMenuName: .None
+				lpszClassName: .Some(cname)
+				hIconSm: .None
+			}
+			// SAFETY: Stack `wc` and NUL-terminated `cname` live for the synchronous `RegisterClassExA` call.
+			let atom = unsafe { regFn.Call(&wc) }
+			if atom == 0u16 {
+				let errCode = unsafe { getErrFn.Call() }
+				if errCode != ERROR_CLASS_ALREADY_EXISTS {
+					return errCode as I64
+				}
+			}
+			0
+		})
+		if regOk != 0 {
+			return .Err(WindowError.WithCode(.WindowCreateFailed, regOk as I32, "RegisterClassExA failed"))
+		}
+		gWinClassReady.Store(true)
+	}
+	let style: U32 = if cfg.frameless {
+		WS_POPUP
+	} else if cfg.resizable {
+		WS_OVERLAPPEDWINDOW
+	} else {
+		WS_FIXED_WINDOW
+	}
+	let createFn = api.createWindowExA.AsFunc[(U32, *U8, *U8, U32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
+	let hwndOpt = WithCStringPtr(className, (ccls) => {
+		WithCStringPtr(cfg.title, (ctitle) => {
+			// SAFETY: Valid NUL-terminated class name and title strings for `CreateWindowExA`.
+			unsafe {
+				createFn.Call(
+					0u32,
+					ccls,
+					ctitle,
+					style,
+					CW_USEDEFAULT,
+					CW_USEDEFAULT,
+					cfg.width,
+					cfg.height,
+					.None,
+					.None,
+					hInst,
+					.None
+				)
+			}
+		})
+	})
+	let hwnd = match hwndOpt {
+		.Some(h) => h
+		.None => return .Err(WindowError.New(.WindowCreateFailed, "CreateWindowExA returned null"))
+	}
+	let getDcFn = api.getDc.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+	// SAFETY: Obtains `HDC` for live `HWND`; released in `PlatformCloseWindow`.
+	let hdc = match unsafe { getDcFn.Call(hwnd) } {
+		.Some(d) => d
+		.None => {
+			let destroyFn = api.destroyWindow.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Destroys live `HWND` when `GetDC` fails.
+			_ = unsafe { destroyFn.Call(hwnd) }
+			return .Err(WindowError.New(.WindowCreateFailed, "GetDC returned null"))
+		}
+	}
+	var hglrc: ?*ffi.CVoid = .None
+	if cfg.enableGlContext {
+		hglrc = WinCreateGlContext(api, hdc, cfg)
+		if hglrc == .None {
+			let relFn = api.releaseDc.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]()
+			let destroyFn = api.destroyWindow.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Releases `HDC` and destroys `HWND` on WGL failure.
+			_ = unsafe { relFn.Call(hwnd, hdc) }
+			// SAFETY: Destroys live `HWND` once on cleanup path.
+			_ = unsafe { destroyFn.Call(hwnd) }
+			return .Err(WindowError.New(.ContextCreateFailed, "WGL context creation failed"))
+		}
+	}
+	if cfg.visible {
+		let showFn = api.showWindow.AsFunc[(*ffi.CVoid, I32) -> I32]()
+		// SAFETY: Displays live `HWND`.
+		_ = unsafe { showFn.Call(hwnd, SW_SHOW) }
+	}
+	let scale = WinQueryScale(api, .Some(hwnd))
+	let handle = NativeSurfaceHandle{
+		backend: .WindowsWin32
+		windowHandle: hwnd as USize
+		displayOrView: hdc as USize
+		layerHandle: match hInst {
+			.Some(p) => p as USize
+			.None => 0usize
+		}
+		glContextHandle: match hglrc {
+			.Some(g) => g as USize
+			.None => 0usize
+		}
+	}
+	.Ok(PlatformOpenResult{
+		backend: NativeBackend{
+			api: api
+			hwnd: .Some(hwnd)
+			hdc: .Some(hdc)
+			hInstance: hInst
+			hglrc: hglrc
+			width: cfg.width
+			height: cfg.height
+			scale: scale
+		}
+		handle: handle
+		scale: scale
+	})
+}

@@ -1,0 +1,208 @@
+//! Windows Win32 event pump, GDI `StretchDIBits` software presentation, scale query, and teardown.
+//! Split from `backend_windows.lin` to keep every non-test file under 600 lines.
+//!
+//! STATUS: **Experimental** — pending real Windows desktop smoke verification.
+
+@file:When(BuildTarget.OS == .Windows)
+
+import core.ffi
+
+fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
+	let api = b.api
+	let peekFn = api.peekMessageA.AsFunc[(*WinMsg, ?*ffi.CVoid, U32, U32, U32) -> I32]()
+	let transFn = api.translateMessage.AsFunc[(*WinMsg) -> I32]()
+	let dispFn = api.dispatchMessageA.AsFunc[(*WinMsg) -> ISize]()
+	var msg = WinMsg{
+		hwnd: .None
+		message: 0u32
+		wParam: 0usize
+		lParam: 0 as ISize
+		time: 0u32
+		pt: WinPoint{ x: 0 as I32; y: 0 as I32 }
+		lPrivate: 0u32
+	}
+	var count: I64 = 0
+	var dropped: I64 = 0
+	// SAFETY: Stack-allocated `WinMsg` struct is valid for Win32 message pump.
+	for unsafe { peekFn.Call(&msg, b.hwnd, 0u32, 0u32, PM_REMOVE) } != 0 as I32 {
+		let m = msg.message
+		let wp = msg.wParam as U64
+		let lp = msg.lParam as I64
+		var mapped: ?WindowEvent = .None
+		if m == WM_QUIT || m == WM_CLOSE {
+			mapped = .Some(WindowEvent.CloseRequested)
+		} else if m == WM_SIZE {
+			let w = (lp & 0xFFFF) as I32
+			let h = ((lp >> 16) & 0xFFFF) as I32
+			b.width = w
+			b.height = h
+			mapped = .Some(WindowEvent.Resized{ width: w; height: h })
+		} else if m == WM_SETFOCUS {
+			mapped = .Some(WindowEvent.Focused{ focused: true })
+		} else if m == WM_KILLFOCUS {
+			mapped = .Some(WindowEvent.Focused{ focused: false })
+		} else if m == WM_KEYDOWN {
+			let rep = ((lp >> 30) & 1) != 0
+			mapped = .Some(WindowEvent.KeyDown{ key: MapWinVk(wp); repeat: rep })
+		} else if m == WM_KEYUP {
+			mapped = .Some(WindowEvent.KeyUp{ key: MapWinVk(wp) })
+		} else if m == WM_CHAR {
+			mapped = .Some(WindowEvent.TextInput{ codepoint: wp as U32 })
+		} else if m == WM_MOUSEMOVE {
+			let x = (lp & 0xFFFF) as I16 as F64
+			let y = ((lp >> 16) & 0xFFFF) as I16 as F64
+			mapped = .Some(WindowEvent.MouseMove{ x: x; y: y })
+		} else if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN {
+			let x = (lp & 0xFFFF) as I16 as F64
+			let y = ((lp >> 16) & 0xFFFF) as I16 as F64
+			let btn: MouseButton = if m == WM_LBUTTONDOWN {
+				.Left
+			} else if m == WM_RBUTTONDOWN {
+				.Right
+			} else {
+				.Middle
+			}
+			mapped = .Some(WindowEvent.MouseDown{ button: btn; x: x; y: y })
+		} else if m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP {
+			let x = (lp & 0xFFFF) as I16 as F64
+			let y = ((lp >> 16) & 0xFFFF) as I16 as F64
+			let btn: MouseButton = if m == WM_LBUTTONUP {
+				.Left
+			} else if m == WM_RBUTTONUP {
+				.Right
+			} else {
+				.Middle
+			}
+			mapped = .Some(WindowEvent.MouseUp{ button: btn; x: x; y: y })
+		} else if m == WM_MOUSEWHEEL {
+			let dy = ((wp >> 16) & 0xFFFFu64) as I16 as F64 / 120.0
+			mapped = .Some(WindowEvent.MouseWheel{ deltaX: 0.0; deltaY: dy })
+		} else if m == WM_MOUSEHWHEEL {
+			let dx = ((wp >> 16) & 0xFFFFu64) as I16 as F64 / 120.0
+			mapped = .Some(WindowEvent.MouseWheel{ deltaX: dx; deltaY: 0.0 })
+		} else if m == WM_DPICHANGED {
+			let dpi = (wp & 0xFFFFu64) as F64
+			if dpi > 0.0 {
+				let s = dpi / 96.0
+				b.scale = s
+				mapped = .Some(WindowEvent.ScaleChanged{ scale: s })
+			}
+		}
+		if let .Some(ev) = mapped {
+			if count < maxEvents {
+				out.Push(ev)
+				count += 1
+			} else {
+				dropped += 1
+			}
+		}
+		// SAFETY: Translates and dispatches the dequeued stack-allocated `WinMsg`.
+		unsafe {
+			_ = transFn.Call(&msg)
+			_ = dispFn.Call(&msg)
+		}
+	}
+	if gWinCloseRequested.Load() {
+		gWinCloseRequested.Store(false)
+		if count < maxEvents {
+			out.Push(WindowEvent.CloseRequested)
+			count += 1
+		} else {
+			dropped += 1
+		}
+	}
+	if dropped > 0 {
+		out.Push(WindowEvent.EventsDropped{ count: dropped })
+	}
+	.Ok(.())
+}
+
+fun PlatformPresentRgba(
+	var b: NativeBackend,
+	pixels: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	var scratch: List[U8]
+) -> Unit ! WindowError {
+	let hdc = match b.hdc {
+		.Some(d) => d
+		.None => return .Err(WindowError.New(.PresentFailed, "Win32 HDC is unavailable"))
+	}
+	let tightBytes = width as I64 * height as I64 * 4
+	EnsureByteListLen(var scratch, tightBytes)
+	ConvertRgbaToBgraRaw(pixels, width, height, strideBytes, var scratch)
+	var bi = WinBitmapInfo{
+		bmiHeader: WinBitmapInfoHeader{
+			biSize: 40u32
+			biWidth: width
+			biHeight: -height
+			biPlanes: 1u16
+			biBitCount: 32u16
+			biCompression: BI_RGB
+			biSizeImage: tightBytes as U32
+			biXPelsPerMeter: 0 as I32
+			biYPelsPerMeter: 0 as I32
+			biClrUsed: 0u32
+			biClrImportant: 0u32
+		}
+		bmiColors0: 0u32
+	}
+	let stretchFn = b.api.stretchDiBits.AsFunc[(*ffi.CVoid, I32, I32, I32, I32, I32, I32, I32, I32, *U8, *WinBitmapInfo, U32, U32) -> I32]()
+	fixed (scratch) {
+		// SAFETY: `scratch` holds `tightBytes` valid top-down BGRA bytes pinned by `fixed`.
+		let drawn = unsafe {
+			stretchFn.Call(
+				hdc,
+				0 as I32,
+				0 as I32,
+				width,
+				height,
+				0 as I32,
+				0 as I32,
+				width,
+				height,
+				scratch.AsPtr(),
+				&bi,
+				DIB_RGB_COLORS,
+				SRCCOPY
+			)
+		}
+		if drawn == 0 as I32 {
+			return .Err(WindowError.New(.PresentFailed, "StretchDIBits returned 0"))
+		}
+	}
+	.Ok(.())
+}
+
+fun PlatformScaleFactor(b: NativeBackend) -> F64 {
+	WinQueryScale(b.api, b.hwnd)
+}
+
+fun PlatformCloseWindow(var b: NativeBackend) {
+	if let .Some(gl) = b.hglrc {
+		if let .Some(mkSym) = b.api.wglMakeCurrent {
+			let mkFn = mkSym.AsFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> I32]()
+			// SAFETY: Detaches current WGL context before deletion.
+			_ = unsafe { mkFn.Call(.None, .None) }
+		}
+		if let .Some(delSym) = b.api.wglDeleteContext {
+			let delFn = delSym.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Deletes live `HGLRC` exactly once.
+			_ = unsafe { delFn.Call(gl) }
+		}
+		b.hglrc = .None
+	}
+	if let .Some(hw) = b.hwnd {
+		if let .Some(dc) = b.hdc {
+			let relFn = b.api.releaseDc.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]()
+			// SAFETY: Releases `HDC` acquired by `GetDC` for live `HWND`.
+			_ = unsafe { relFn.Call(hw, dc) }
+			b.hdc = .None
+		}
+		let destroyFn = b.api.destroyWindow.AsFunc[(*ffi.CVoid) -> I32]()
+		// SAFETY: Destroys live `HWND` exactly once.
+		_ = unsafe { destroyFn.Call(hw) }
+		b.hwnd = .None
+	}
+}

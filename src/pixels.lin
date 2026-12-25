@@ -1,0 +1,221 @@
+//! RGBA8888 pixel buffer validation, overflow protection, and zero-alloc conversion kernels.
+
+import core.mem
+
+const I64_MAX_VAL: I64 = 9223372036854775807
+
+/// Validates `(width, height, strideBytes)` and `pixelLen` against `maxPixelsBytes` using
+/// overflow-safe `I64` arithmetic. Returns the required tight output byte length (`width * height * 4`).
+pub fun ValidateRgbaBounds(
+	pixelLen: I64,
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	maxPixelsBytes: I64
+) -> I64 ! WindowError {
+	if width <= 0 as I32 || height <= 0 as I32 {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "surface width and height must be > 0"))
+	}
+	if maxPixelsBytes <= 0 {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "maxPixelsBytes must be > 0"))
+	}
+	let w = width as I64
+	let h = height as I64
+	let stride = strideBytes as I64
+	if w > I64_MAX_VAL / 4 {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "row byte width overflows I64"))
+	}
+	let rowBytes = w * 4
+	if stride < rowBytes {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "strideBytes must be >= width * 4"))
+	}
+	if h > I64_MAX_VAL / rowBytes {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "tight pixel buffer size overflows I64"))
+	}
+	let tightBytes = rowBytes * h
+	if h > 1 && h - 1 > (I64_MAX_VAL - rowBytes) / stride {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "strided pixel buffer size overflows I64"))
+	}
+	let requiredSrcBytes = (h - 1) * stride + rowBytes
+	if requiredSrcBytes > maxPixelsBytes {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "pixel buffer exceeds maxPixelsBytes budget"))
+	}
+	if pixelLen < requiredSrcBytes {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "pixel slice is smaller than required strided size"))
+	}
+	.Ok(tightBytes)
+}
+
+/// Ensures `dst.Len() == requiredLen` without reallocating when `dst` already has sufficient length.
+/// On first growth, reserves exact capacity so steady-state frames incur zero heap allocations.
+fun EnsureByteListLen(var dst: List[U8], requiredLen: I64) {
+	if dst.Len() < requiredLen {
+		let grow = requiredLen - dst.Len()
+		dst.Reserve(grow)
+		var i: I64 = 0
+		for i < grow {
+			dst.Push(0u8)
+			i += 1
+		}
+	}
+}
+
+/// `@NoGC` tight RGBA8888 `[R, G, B, A]` -> BGRA8888 `[B, G, R, A]` conversion kernel.
+///
+/// Caller must ensure `width > 0`, `height > 0`, `strideBytes >= width * 4`,
+/// `src.Len() >= (height - 1) * strideBytes + width * 4`, and `dst.Len() >= width * height * 4`.
+@NoGC
+fun ConvertRgbaToBgraRaw(src: Slice[U8], width: I32, height: I32, strideBytes: I32, var dst: List[U8]) {
+	let w = width as I64
+	let h = height as I64
+	let rowBytes = w * 4
+	let stride = strideBytes as I64
+	let tightBytes = rowBytes * h
+	if w <= 0 || h <= 0 || stride < rowBytes || src.Len() < (h - 1) * stride + rowBytes || dst.Len() < tightBytes {
+		return
+	}
+	fixed (src, dst) {
+		// SAFETY: Bounds above guarantee `srcPtr` is valid for `[0, (h-1)*stride + rowBytes)`
+		// and `dstPtr` is valid for `[0, tightBytes)`; `fixed` pins both buffers against GC relocation.
+		unsafe {
+			let srcPtr = src.AsPtr()
+			let dstPtr = dst.AsPtr()
+			var y: I64 = 0
+			var dstRow: I64 = 0
+			var srcRow: I64 = 0
+			for y < h {
+				var x: I64 = 0
+				var si = srcRow
+				var di = dstRow
+				for x < w {
+					let r = srcPtr[si]
+					let g = srcPtr[si + 1]
+					let b = srcPtr[si + 2]
+					let a = srcPtr[si + 3]
+					dstPtr[di] = b
+					dstPtr[di + 1] = g
+					dstPtr[di + 2] = r
+					dstPtr[di + 3] = a
+					si += 4
+					di += 4
+					x += 1
+				}
+				srcRow += stride
+				dstRow += rowBytes
+				y += 1
+			}
+		}
+	}
+}
+
+/// Converts a top-down `RGBA8888` buffer (`[R, G, B, A]`, straight alpha) into a tightly packed
+/// top-down `BGRA8888` buffer (`[B, G, R, A]`) inside `dst`.
+///
+/// Validates dimensions, stride, and overflow before resizing `dst`; steady-state calls with an
+/// already-sized `dst` perform zero heap allocations.
+pub fun ConvertRgbaToBgraInto(
+	src: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	var dst: List[U8]
+) -> Unit ! WindowError {
+	let tightBytes = try ValidateRgbaBounds(src.Len(), width, height, strideBytes, DEFAULT_MAX_PIXELS_BYTES)
+	EnsureByteListLen(var dst, tightBytes)
+	ConvertRgbaToBgraRaw(src, width, height, strideBytes, var dst)
+	.Ok(.())
+}
+
+/// Packs a strided `RGBA8888` buffer tightly into `dst` (row stride = `width * 4`) without channel swap.
+/// Steady-state calls with an already-sized `dst` perform zero heap allocations.
+fun PackRgbaTightInto(src: Slice[U8], width: I32, height: I32, strideBytes: I32, var dst: List[U8]) {
+	let w = width as I64
+	let h = height as I64
+	let rowBytes = w * 4
+	let stride = strideBytes as I64
+	let tightBytes = rowBytes * h
+	if w <= 0 || h <= 0 || stride < rowBytes || src.Len() < (h - 1) * stride + rowBytes {
+		return
+	}
+	EnsureByteListLen(var dst, tightBytes)
+	fixed (src, dst) {
+		// SAFETY: Bounds above guarantee valid byte ranges for both `srcPtr` and `dstPtr`;
+		// `fixed` pins both buffers against GC relocation.
+		unsafe {
+			let srcPtr = src.AsPtr()
+			let dstPtr = dst.AsPtr()
+			if stride == rowBytes {
+				mem.Copy(dstPtr, srcPtr, tightBytes)
+			} else {
+				var y: I64 = 0
+				var srcRow: I64 = 0
+				var dstRow: I64 = 0
+				for y < h {
+					mem.Copy(dstPtr + dstRow, srcPtr + srcRow, rowBytes)
+					srcRow += stride
+					dstRow += rowBytes
+					y += 1
+				}
+			}
+		}
+	}
+}
+
+/// `@NoGC` tight packer converting `U32` `0xRRGGBBAA` pixels into byte order `[R, G, B, A]`.
+@NoGC
+fun UnpackRgbaU32Raw(src: Slice[U32], count: I64, var dst: List[U8]) {
+	if count <= 0 || src.Len() < count || dst.Len() < count * 4 {
+		return
+	}
+	fixed (src, dst) {
+		// SAFETY: Bounds above guarantee `srcPtr` has `count` elements and `dstPtr` has `count * 4` bytes;
+		// `fixed` pins both buffers against GC relocation.
+		unsafe {
+			let srcPtr = src.AsPtr()
+			let dstPtr = dst.AsPtr()
+			var i: I64 = 0
+			var di: I64 = 0
+			for i < count {
+				let px = srcPtr[i]
+				dstPtr[di] = ((px >> 24) & 0xFFu32) as U8
+				dstPtr[di + 1] = ((px >> 16) & 0xFFu32) as U8
+				dstPtr[di + 2] = ((px >> 8) & 0xFFu32) as U8
+				dstPtr[di + 3] = (px & 0xFFu32) as U8
+				i += 1
+				di += 4
+			}
+		}
+	}
+}
+
+/// Validates and unpacks `0xRRGGBBAA` `U32` pixels into `dst` as tightly packed `[R, G, B, A]` bytes.
+pub fun UnpackRgbaU32Into(
+	src: Slice[U32],
+	width: I32,
+	height: I32,
+	maxPixelsBytes: I64,
+	var dst: List[U8]
+) -> Unit ! WindowError {
+	if width <= 0 as I32 || height <= 0 as I32 {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "surface width and height must be > 0"))
+	}
+	let w = width as I64
+	let h = height as I64
+	if w > I64_MAX_VAL / h {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "pixel count overflows I64"))
+	}
+	let count = w * h
+	if count > I64_MAX_VAL / 4 {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "pixel byte count overflows I64"))
+	}
+	let tightBytes = count * 4
+	if tightBytes > maxPixelsBytes {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "pixel buffer exceeds maxPixelsBytes budget"))
+	}
+	if src.Len() < count {
+		return .Err(WindowError.New(.SurfaceBoundsExceeded, "U32 pixel slice is smaller than width * height"))
+	}
+	EnsureByteListLen(var dst, tightBytes)
+	UnpackRgbaU32Raw(src, count, var dst)
+	.Ok(.())
+}

@@ -1,0 +1,124 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchConvertRgbaToBgra720p(b: ^testing.Bench) {
+	let w = 1280 as I32
+	let h = 720 as I32
+	let stride = w * 4 as I32
+	let n = stride as I64 * h as I64
+	var src: List[U8] = List[U8].WithCapacity(n)
+	var dst: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		src.Push((i & 0xFF) as U8)
+		dst.Push(0u8)
+		i += 1
+	}
+	let srcSlice = src.AsSlice()
+	let dstCap = dst
+	b.SetBytes(n)
+	b.Iter(() => {
+		var localDst = dstCap
+		match ConvertRgbaToBgraInto(srcSlice, w, h, stride, var localDst) {
+			.Ok(_) => b.Keep(localDst[0] as U64 + localDst[n - 1] as U64)
+			.Err(_) => b.Keep(0u64)
+		}
+	})
+}
+
+@Bench
+fun BenchConvertRgbaToBgraStridePad(b: ^testing.Bench) {
+	let w = 640 as I32
+	let h = 360 as I32
+	let stride = 2600 as I32
+	let srcLen = (h - 1 as I32) as I64 * stride as I64 + w as I64 * 4
+	let dstLen = w as I64 * h as I64 * 4
+	var src: List[U8] = List[U8].WithCapacity(srcLen)
+	var dst: List[U8] = List[U8].WithCapacity(dstLen)
+	var i: I64 = 0
+	for i < srcLen {
+		src.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	i = 0
+	for i < dstLen {
+		dst.Push(0u8)
+		i += 1
+	}
+	let srcSlice = src.AsSlice()
+	let dstCap = dst
+	b.SetBytes(dstLen)
+	b.Iter(() => {
+		var localDst = dstCap
+		match ConvertRgbaToBgraInto(srcSlice, w, h, stride, var localDst) {
+			.Ok(_) => b.Keep(localDst[0] as U64 + localDst[dstLen - 1] as U64)
+			.Err(_) => b.Keep(0u64)
+		}
+	})
+}
+
+@Bench
+fun BenchMockPresentRgba320p(b: ^testing.Bench) {
+	let w = 320 as I32
+	let h = 240 as I32
+	let stride = w * 4 as I32
+	let n = stride as I64 * h as I64
+	var src: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		src.Push((i * 3 & 0xFF) as U8)
+		i += 1
+	}
+	let srcSlice = src.AsSlice()
+	var cfg = WindowConfig.Default()
+	cfg.width = w
+	cfg.height = h
+	var win = match Window.OpenMock(cfg) {
+		.Ok(ow) => ow
+		.Err(_) => return
+	}
+	let winRef = win
+	b.SetBytes(n)
+	b.Iter(() => {
+		var localWin = winRef
+		match localWin.PresentRgba(srcSlice, w, h, stride) {
+			.Ok(_) => b.Keep(localWin.MockPresentCount())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+	win.Close()
+}
+
+@Bench
+fun BenchMockPollEvents128(b: ^testing.Bench) {
+	var win = match Window.OpenMock(WindowConfig.Default()) {
+		.Ok(ow) => ow
+		.Err(_) => return
+	}
+	let winRef = win
+	b.Iter(() => {
+		var localWin = winRef
+		var i: I64 = 0
+		for i < 128 {
+			let kind = i & 3
+			let ev = if kind == 0 {
+				WindowEvent.MouseMove{ x: i as F64; y: i as F64 }
+			} else if kind == 1 {
+				WindowEvent.KeyDown{ key: .A; repeat: false }
+			} else if kind == 2 {
+				WindowEvent.TextInput{ codepoint: 65u32 + i as U32 % 26u32 }
+			} else {
+				WindowEvent.MouseWheel{ deltaX: 0.0; deltaY: 1.0 }
+			}
+			_ = localWin.InjectMockEvent(ev)
+			i += 1
+		}
+		match localWin.PollEvents() {
+			.Ok(list) => b.Keep(list.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+	win.Close()
+}

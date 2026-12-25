@@ -1,0 +1,566 @@
+//! Linux X11 + optional GLX backend (`libX11.so.6`, `libGL.so.1`).
+//!
+//! STATUS: **Experimental** — compile-checked against Lin 0.21.3 CI, pending real X11 desktop smoke verification.
+
+@file:When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS && BuildTarget.IS_UNIX)
+
+import core.ffi
+import dynload
+
+// X11 event masks & event types
+const X11_KEY_PRESS_MASK: I64 = 1
+const X11_KEY_RELEASE_MASK: I64 = 2
+const X11_BUTTON_PRESS_MASK: I64 = 4
+const X11_BUTTON_RELEASE_MASK: I64 = 8
+const X11_POINTER_MOTION_MASK: I64 = 64
+const X11_STRUCTURE_NOTIFY_MASK: I64 = 131072
+const X11_FOCUS_CHANGE_MASK: I64 = 2097152
+const X11_Z_PIXMAP: I32 = 2 as I32
+
+const X11_EV_KEY_PRESS: I32 = 2 as I32
+const X11_EV_KEY_RELEASE: I32 = 3 as I32
+const X11_EV_BUTTON_PRESS: I32 = 4 as I32
+const X11_EV_BUTTON_RELEASE: I32 = 5 as I32
+const X11_EV_MOTION_NOTIFY: I32 = 6 as I32
+const X11_EV_FOCUS_IN: I32 = 9 as I32
+const X11_EV_FOCUS_OUT: I32 = 10 as I32
+const X11_EV_CONFIGURE_NOTIFY: I32 = 22 as I32
+const X11_EV_CLIENT_MESSAGE: I32 = 33 as I32
+
+// XEvent buffer size on 64-bit Linux (24 * sizeof(long) = 192 bytes)
+const X11_EVENT_BYTES: I64 = 192
+
+@ReprC
+struct X11EventBuf {
+	words: Array[I64, 24]
+}
+
+struct X11Api {
+	xOpenDisplay: dynload.DynSymbol
+	xCloseDisplay: dynload.DynSymbol
+	xDefaultScreen: dynload.DynSymbol
+	xRootWindow: dynload.DynSymbol
+	xCreateSimpleWindow: dynload.DynSymbol
+	xDestroyWindow: dynload.DynSymbol
+	xStoreName: dynload.DynSymbol
+	xSelectInput: dynload.DynSymbol
+	xMapWindow: dynload.DynSymbol
+	xFlush: dynload.DynSymbol
+	xPending: dynload.DynSymbol
+	xNextEvent: dynload.DynSymbol
+	xInternAtom: dynload.DynSymbol
+	xSetWmProtocols: dynload.DynSymbol
+	xDefaultVisual: dynload.DynSymbol
+	xDefaultDepth: dynload.DynSymbol
+	xDefaultGc: dynload.DynSymbol
+	xCreateImage: dynload.DynSymbol
+	xPutImage: dynload.DynSymbol
+	xFree: ?dynload.DynSymbol
+	xLookupKeysym: ?dynload.DynSymbol
+	glxChooseVisual: ?dynload.DynSymbol
+	glxCreateContext: ?dynload.DynSymbol
+	glxMakeCurrent: ?dynload.DynSymbol
+	glxDestroyContext: ?dynload.DynSymbol
+}
+
+struct NativeBackend {
+	api: X11Api
+	display: ?*ffi.CVoid
+	windowId: U64
+	screen: I32
+	gc: ?*ffi.CVoid
+	visual: ?*ffi.CVoid
+	depth: I32
+	wmDeleteAtom: U64
+	glxCtx: ?*ffi.CVoid
+	width: I32
+	height: I32
+}
+
+struct PlatformOpenResult {
+	backend: NativeBackend
+	handle: NativeSurfaceHandle
+	scale: F64
+}
+
+let gX11RegLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gX11RegSlot: Channel[dynload.SafeRegistry[X11Api]] = Channel[dynload.SafeRegistry[X11Api]].New(1)
+
+fun X11OptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
+	match dynload.Sym(handle, name) {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+}
+
+fun GetX11Registry() -> dynload.SafeRegistry[X11Api] {
+	gX11RegLock.With(() => {
+		match gX11RegSlot.TryRecv() {
+			.Ok(reg) => {
+				_ = gX11RegSlot.TrySend(reg)
+				reg
+			}
+			_ => {
+				let reg = dynload.SafeRegistry[X11Api].New()
+				_ = gX11RegSlot.TrySend(reg)
+				reg
+			}
+		}
+	})
+}
+
+fun ResolveX11Api(x11: dynload.DynHandle, path: String) -> X11Api ! dynload.DynError {
+	_ = path
+	var glxChoose: ?dynload.DynSymbol = .None
+	var glxCreate: ?dynload.DynSymbol = .None
+	var glxMakeCur: ?dynload.DynSymbol = .None
+	var glxDestroy: ?dynload.DynSymbol = .None
+	let glCands: List[String] = ["libGL.so.1", "libGL.so"]
+	var i: I64 = 0
+	for i < glCands.Len() {
+		if let .Ok(gl) = dynload.Open(glCands[i]) {
+			glxChoose = X11OptSym(gl, "glXChooseVisual")
+			glxCreate = X11OptSym(gl, "glXCreateContext")
+			glxMakeCur = X11OptSym(gl, "glXMakeCurrent")
+			glxDestroy = X11OptSym(gl, "glXDestroyContext")
+			break
+		}
+		i += 1
+	}
+	.Ok(X11Api{
+		xOpenDisplay: try dynload.Sym(x11, "XOpenDisplay")
+		xCloseDisplay: try dynload.Sym(x11, "XCloseDisplay")
+		xDefaultScreen: try dynload.Sym(x11, "XDefaultScreen")
+		xRootWindow: try dynload.Sym(x11, "XRootWindow")
+		xCreateSimpleWindow: try dynload.Sym(x11, "XCreateSimpleWindow")
+		xDestroyWindow: try dynload.Sym(x11, "XDestroyWindow")
+		xStoreName: try dynload.Sym(x11, "XStoreName")
+		xSelectInput: try dynload.Sym(x11, "XSelectInput")
+		xMapWindow: try dynload.Sym(x11, "XMapWindow")
+		xFlush: try dynload.Sym(x11, "XFlush")
+		xPending: try dynload.Sym(x11, "XPending")
+		xNextEvent: try dynload.Sym(x11, "XNextEvent")
+		xInternAtom: try dynload.Sym(x11, "XInternAtom")
+		xSetWmProtocols: try dynload.Sym(x11, "XSetWMProtocols")
+		xDefaultVisual: try dynload.Sym(x11, "XDefaultVisual")
+		xDefaultDepth: try dynload.Sym(x11, "XDefaultDepth")
+		xDefaultGc: try dynload.Sym(x11, "XDefaultGC")
+		xCreateImage: try dynload.Sym(x11, "XCreateImage")
+		xPutImage: try dynload.Sym(x11, "XPutImage")
+		xFree: X11OptSym(x11, "XFree")
+		xLookupKeysym: X11OptSym(x11, "XLookupKeysym")
+		glxChooseVisual: glxChoose
+		glxCreateContext: glxCreate
+		glxMakeCurrent: glxMakeCur
+		glxDestroyContext: glxDestroy
+	})
+}
+
+fun LoadX11Api() -> X11Api ! WindowError {
+	let reg = GetX11Registry()
+	if let .Some(api) = reg.Current() {
+		return .Ok(api)
+	}
+	let cands: List[String] = ["libX11.so.6", "libX11.so"]
+	match reg.LoadCandidates(cands, ResolveX11Api) {
+		.Ok(api) => .Ok(api)
+		.Err(e) => .Err(MapDynError(e))
+	}
+}
+
+fun MapX11Keysym(sym: U64) -> KeyCode {
+	if sym >= 0x61u64 && sym <= 0x7Au64 {
+		match sym {
+			0x61u64 => return .A
+			0x62u64 => return .B
+			0x63u64 => return .C
+			0x64u64 => return .D
+			0x65u64 => return .E
+			0x66u64 => return .F
+			0x67u64 => return .G
+			0x68u64 => return .H
+			0x69u64 => return .I
+			0x6Au64 => return .J
+			0x6Bu64 => return .K
+			0x6Cu64 => return .L
+			0x6Du64 => return .M
+			0x6Eu64 => return .N
+			0x6Fu64 => return .O
+			0x70u64 => return .P
+			0x71u64 => return .Q
+			0x72u64 => return .R
+			0x73u64 => return .S
+			0x74u64 => return .T
+			0x75u64 => return .U
+			0x76u64 => return .V
+			0x77u64 => return .W
+			0x78u64 => return .X
+			0x79u64 => return .Y
+			_ => return .Z
+		}
+	}
+	match sym {
+		0x30u64 => .Num0
+		0x31u64 => .Num1
+		0x32u64 => .Num2
+		0x33u64 => .Num3
+		0x34u64 => .Num4
+		0x35u64 => .Num5
+		0x36u64 => .Num6
+		0x37u64 => .Num7
+		0x38u64 => .Num8
+		0x39u64 => .Num9
+		0xFF1Bu64 => .Escape
+		0xFF0Du64 => .Enter
+		0x20u64 => .Space
+		0xFF09u64 => .Tab
+		0xFF08u64 => .Backspace
+		0xFFFFu64 => .Delete
+		0xFF63u64 => .Insert
+		0xFF50u64 => .Home
+		0xFF57u64 => .End
+		0xFF55u64 => .PageUp
+		0xFF56u64 => .PageDown
+		0xFF52u64 => .Up
+		0xFF54u64 => .Down
+		0xFF51u64 => .Left
+		0xFF53u64 => .Right
+		0xFFE1u64 => .LeftShift
+		0xFFE2u64 => .RightShift
+		0xFFE3u64 => .LeftCtrl
+		0xFFE4u64 => .RightCtrl
+		0xFFE9u64 => .LeftAlt
+		0xFFEAu64 => .RightAlt
+		_ => .Unknown
+	}
+}
+
+fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
+	let api = try LoadX11Api()
+	let openDisp = api.xOpenDisplay.AsFunc[(?*U8) -> ?*ffi.CVoid]()
+	// SAFETY: Passing NULL opens the display specified by `$DISPLAY` (or returns NULL when headless).
+	let display = match unsafe { openDisp.Call(.None) } {
+		.Some(d) => d
+		.None => return .Err(WindowError.New(.WindowCreateFailed, "XOpenDisplay failed (is DISPLAY set?)"))
+	}
+	let defScreen = api.xDefaultScreen.AsFunc[(*ffi.CVoid) -> I32]()
+	let rootWin = api.xRootWindow.AsFunc[(*ffi.CVoid, I32) -> U64]()
+	let createWin = api.xCreateSimpleWindow.AsFunc[(*ffi.CVoid, U64, I32, I32, U32, U32, U32, U64, U64) -> U64]()
+	let storeName = api.xStoreName.AsFunc[(*ffi.CVoid, U64, *U8) -> I32]()
+	let selectInput = api.xSelectInput.AsFunc[(*ffi.CVoid, U64, I64) -> I32]()
+	let mapWin = api.xMapWindow.AsFunc[(*ffi.CVoid, U64) -> I32]()
+	let flushFn = api.xFlush.AsFunc[(*ffi.CVoid) -> I32]()
+	let defVis = api.xDefaultVisual.AsFunc[(*ffi.CVoid, I32) -> ?*ffi.CVoid]()
+	let defDepth = api.xDefaultDepth.AsFunc[(*ffi.CVoid, I32) -> I32]()
+	let defGc = api.xDefaultGc.AsFunc[(*ffi.CVoid, I32) -> ?*ffi.CVoid]()
+	let internAtom = api.xInternAtom.AsFunc[(*ffi.CVoid, *U8, I32) -> U64]()
+	let setProtocols = api.xSetWmProtocols.AsFunc[(*ffi.CVoid, U64, *U64, I32) -> I32]()
+
+	// SAFETY: `display` is live for all X11 setup calls below.
+	let screen = unsafe { defScreen.Call(display) }
+	let root = unsafe { rootWin.Call(display, screen) }
+	let winId = unsafe {
+		createWin.Call(display, root, 0 as I32, 0 as I32, cfg.width as U32, cfg.height as U32, 0u32, 0u64, 0u64)
+	}
+	if winId == 0u64 {
+		let closeDisp = api.xCloseDisplay.AsFunc[(*ffi.CVoid) -> I32]()
+		// SAFETY: Closes live X11 display connection on window creation failure.
+		_ = unsafe { closeDisp.Call(display) }
+		return .Err(WindowError.New(.WindowCreateFailed, "XCreateSimpleWindow returned 0"))
+	}
+	_ = WithCStringI64(cfg.title, (ctitle) => {
+		// SAFETY: `ctitle` is NUL-terminated for synchronous `XStoreName`.
+		unsafe {
+			storeName.Call(display, winId, ctitle) as I64
+		}
+	})
+	let mask = X11_KEY_PRESS_MASK | X11_KEY_RELEASE_MASK | X11_BUTTON_PRESS_MASK |
+		X11_BUTTON_RELEASE_MASK | X11_POINTER_MOTION_MASK | X11_STRUCTURE_NOTIFY_MASK |
+		X11_FOCUS_CHANGE_MASK
+	// SAFETY: Registers standard X11 event mask on live window.
+	_ = unsafe { selectInput.Call(display, winId, mask) }
+	let wmDelete = WithCStringI64("WM_DELETE_WINDOW", (cname) => {
+		// SAFETY: `cname` is NUL-terminated for `XInternAtom`.
+		unsafe {
+			internAtom.Call(display, cname, 0 as I32) as I64
+		}
+	}) as U64
+	if wmDelete != 0u64 {
+		var atomArr: Array[U64, 1] = [wmDelete]
+		// SAFETY: Stack array holds one valid `Atom` for `XSetWMProtocols`.
+		_ = unsafe {
+			setProtocols.Call(display, winId, atomArr.AsPtr(), 1 as I32)
+		}
+	}
+	var glxCtx: ?*ffi.CVoid = .None
+	if cfg.enableGlContext {
+		let chooseSym = match api.glxChooseVisual {
+			.Some(s) => s
+			.None => {
+				let destroyWin = api.xDestroyWindow.AsFunc[(*ffi.CVoid, U64) -> I32]()
+				let closeDisp = api.xCloseDisplay.AsFunc[(*ffi.CVoid) -> I32]()
+				// SAFETY: Tears down live window and display on GLX init failure.
+				_ = unsafe { destroyWin.Call(display, winId) }
+				// SAFETY: Closes live X11 display connection once.
+				_ = unsafe { closeDisp.Call(display) }
+				return .Err(WindowError.New(.ContextCreateFailed, "libGL GLX symbols unavailable"))
+			}
+		}
+		let createSym = match api.glxCreateContext {
+			.Some(s) => s
+			.None => return .Err(WindowError.New(.ContextCreateFailed, "glXCreateContext unavailable"))
+		}
+		let makeCurSym = match api.glxMakeCurrent {
+			.Some(s) => s
+			.None => return .Err(WindowError.New(.ContextCreateFailed, "glXMakeCurrent unavailable"))
+		}
+		// GLX_RGBA(4), GLX_DOUBLEBUFFER(5), GLX_DEPTH_SIZE(12), 24, None(0)
+		var attribs: Array[I32, 5] = [4 as I32, 5 as I32, 12 as I32, 24 as I32, 0 as I32]
+		let chooseFn = chooseSym.AsFunc[(*ffi.CVoid, I32, *I32) -> ?*ffi.CVoid]()
+		let createFn = createSym.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid, I32) -> ?*ffi.CVoid]()
+		let makeCurFn = makeCurSym.AsFunc[(*ffi.CVoid, U64, *ffi.CVoid) -> I32]()
+		// SAFETY: Stack attribute array terminated by 0; `XVisualInfo*` returned by `glXChooseVisual`.
+		if let .Some(vi) = unsafe { chooseFn.Call(display, screen, attribs.AsPtr()) } {
+			if let .Some(ctx) = unsafe { createFn.Call(display, vi, .None, 1 as I32) } {
+				if unsafe { makeCurFn.Call(display, winId, ctx) } != 0 as I32 {
+					glxCtx = .Some(ctx)
+				}
+			}
+		}
+		if glxCtx == .None {
+			let destroyWin = api.xDestroyWindow.AsFunc[(*ffi.CVoid, U64) -> I32]()
+			let closeDisp = api.xCloseDisplay.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Tears down live window and display on GLX context failure.
+			_ = unsafe { destroyWin.Call(display, winId) }
+			// SAFETY: Closes live X11 display connection once.
+			_ = unsafe { closeDisp.Call(display) }
+			return .Err(WindowError.New(.ContextCreateFailed, "GLX context creation failed"))
+		}
+	}
+	if cfg.visible {
+		// SAFETY: Maps and flushes the live X11 window.
+		_ = unsafe { mapWin.Call(display, winId) }
+		_ = unsafe { flushFn.Call(display) }
+	}
+	// SAFETY: Queries default visual, depth, and GC for the live X11 display/screen.
+	let visual = unsafe { defVis.Call(display, screen) }
+	// SAFETY: Queries default screen depth for the live X11 display.
+	let depth = unsafe { defDepth.Call(display, screen) }
+	// SAFETY: Queries default GC for the live X11 display.
+	let gc = unsafe { defGc.Call(display, screen) }
+	let handle = NativeSurfaceHandle{
+		backend: .LinuxX11
+		windowHandle: winId as USize
+		displayOrView: display as USize
+		layerHandle: match visual {
+			.Some(v) => v as USize
+			.None => 0usize
+		}
+		glContextHandle: match glxCtx {
+			.Some(g) => g as USize
+			.None => 0usize
+		}
+	}
+	.Ok(PlatformOpenResult{
+		backend: NativeBackend{
+			api: api
+			display: .Some(display)
+			windowId: winId
+			screen: screen
+			gc: gc
+			visual: visual
+			depth: depth
+			wmDeleteAtom: wmDelete
+			glxCtx: glxCtx
+			width: cfg.width
+			height: cfg.height
+		}
+		handle: handle
+		scale: 1.0
+	})
+}
+
+fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
+	let display = match b.display {
+		.Some(d) => d
+		.None => return .Ok(.())
+	}
+	let pendingFn = b.api.xPending.AsFunc[(*ffi.CVoid) -> I32]()
+	let nextFn = b.api.xNextEvent.AsFunc[(*ffi.CVoid, *X11EventBuf) -> I32]()
+	var ev = X11EventBuf{ words: Array.Zero() }
+	var count: I64 = 0
+	var dropped: I64 = 0
+	// SAFETY: `ev` is 192 bytes matching 64-bit `XEvent` union size.
+	for unsafe { pendingFn.Call(display) } > 0 as I32 {
+		_ = unsafe { nextFn.Call(display, &ev) }
+		let evType = (ev.words[0] & 0xFFFFFFFF) as I32
+		var mapped: ?WindowEvent = .None
+		if evType == X11_EV_CLIENT_MESSAGE {
+			if ev.words[7] as U64 == b.wmDeleteAtom && b.wmDeleteAtom != 0u64 {
+				mapped = .Some(WindowEvent.CloseRequested)
+			}
+		} else if evType == X11_EV_FOCUS_IN {
+			mapped = .Some(WindowEvent.Focused{ focused: true })
+		} else if evType == X11_EV_FOCUS_OUT {
+			mapped = .Some(WindowEvent.Focused{ focused: false })
+		} else if evType == X11_EV_KEY_PRESS || evType == X11_EV_KEY_RELEASE {
+			var kc = KeyCode.Unknown
+			if let .Some(symFn) = b.api.xLookupKeysym {
+				let lookup = symFn.AsFunc[(*X11EventBuf, I32) -> U64]()
+				// SAFETY: `ev` contains a valid `XKeyEvent`.
+				kc = MapX11Keysym(unsafe { lookup.Call(&ev, 0 as I32) })
+			}
+			mapped = .Some(if evType == X11_EV_KEY_PRESS {
+				WindowEvent.KeyDown{ key: kc; repeat: false }
+			} else {
+				WindowEvent.KeyUp{ key: kc }
+			})
+		} else if evType == X11_EV_BUTTON_PRESS || evType == X11_EV_BUTTON_RELEASE {
+			let btnCode = (ev.words[10] >> 32) as U32
+			if evType == X11_EV_BUTTON_PRESS && (btnCode == 4u32 || btnCode == 5u32) {
+				let dy = if btnCode == 4u32 { 1.0 } else { -1.0 }
+				mapped = .Some(WindowEvent.MouseWheel{ deltaX: 0.0; deltaY: dy })
+			} else {
+				let mb: MouseButton = if btnCode == 1u32 {
+					.Left
+				} else if btnCode == 2u32 {
+					.Middle
+				} else if btnCode == 3u32 {
+					.Right
+				} else {
+					.Unknown(btnCode)
+				}
+				mapped = .Some(if evType == X11_EV_BUTTON_PRESS {
+					WindowEvent.MouseDown{ button: mb; x: 0.0; y: 0.0 }
+				} else {
+					WindowEvent.MouseUp{ button: mb; x: 0.0; y: 0.0 }
+				})
+			}
+		} else if evType == X11_EV_MOTION_NOTIFY {
+			mapped = .Some(WindowEvent.MouseMove{ x: 0.0; y: 0.0 })
+		} else if evType == X11_EV_CONFIGURE_NOTIFY {
+			let w = (ev.words[7] & 0xFFFFFFFF) as I32
+			let h = ((ev.words[7] >> 32) & 0xFFFFFFFF) as I32
+			if w > 0 as I32 && h > 0 as I32 && (w != b.width || h != b.height) {
+				b.width = w
+				b.height = h
+				mapped = .Some(WindowEvent.Resized{ width: w; height: h })
+			}
+		}
+		if let .Some(me) = mapped {
+			if count < maxEvents {
+				out.Push(me)
+				count += 1
+			} else {
+				dropped += 1
+			}
+		}
+	}
+	if dropped > 0 {
+		out.Push(WindowEvent.EventsDropped{ count: dropped })
+	}
+	.Ok(.())
+}
+
+fun PlatformPresentRgba(
+	var b: NativeBackend,
+	pixels: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	var scratch: List[U8]
+) -> Unit ! WindowError {
+	let display = match b.display {
+		.Some(d) => d
+		.None => return .Err(WindowError.New(.PresentFailed, "X11 Display is unavailable"))
+	}
+	let gc = match b.gc {
+		.Some(g) => g
+		.None => return .Err(WindowError.New(.PresentFailed, "X11 GC is unavailable"))
+	}
+	let visual = match b.visual {
+		.Some(v) => v
+		.None => return .Err(WindowError.New(.PresentFailed, "X11 Visual is unavailable"))
+	}
+	let tightBytes = width as I64 * height as I64 * 4
+	EnsureByteListLen(var scratch, tightBytes)
+	ConvertRgbaToBgraRaw(pixels, width, height, strideBytes, var scratch)
+	let createImg = b.api.xCreateImage.AsFunc[(*ffi.CVoid, *ffi.CVoid, U32, I32, I32, *U8, U32, U32, I32, I32) -> ?*ffi.CVoid]()
+	let putImg = b.api.xPutImage.AsFunc[(*ffi.CVoid, U64, *ffi.CVoid, *ffi.CVoid, I32, I32, I32, I32, U32, U32) -> I32]()
+	let flushFn = b.api.xFlush.AsFunc[(*ffi.CVoid) -> I32]()
+	fixed (scratch) {
+		// SAFETY: `scratch` holds `tightBytes` valid BGRX/BGRA bytes pinned across `XPutImage`.
+		// `XFree` frees only the `XImage` header struct without freeing GC-managed `scratch`.
+		let xImg = match unsafe {
+			createImg.Call(
+				display,
+				visual,
+				b.depth as U32,
+				X11_Z_PIXMAP,
+				0 as I32,
+				scratch.AsPtr(),
+				width as U32,
+				height as U32,
+				32 as I32,
+				width * 4 as I32
+			)
+		} {
+			.Some(img) => img
+			.None => return .Err(WindowError.New(.PresentFailed, "XCreateImage returned null"))
+		}
+		// SAFETY: Blits valid `xImg` backed by pinned `scratch` to live window.
+		_ = unsafe {
+			putImg.Call(
+				display,
+				b.windowId,
+				gc,
+				xImg,
+				0 as I32,
+				0 as I32,
+				0 as I32,
+				0 as I32,
+				width as U32,
+				height as U32
+			)
+		}
+		if let .Some(freeSym) = b.api.xFree {
+			let freeFn = freeSym.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Frees only the `XImage` header allocated by `XCreateImage`.
+			_ = unsafe { freeFn.Call(xImg) }
+		}
+		_ = unsafe { flushFn.Call(display) }
+	}
+	.Ok(.())
+}
+
+fun PlatformScaleFactor(b: NativeBackend) -> F64 {
+	_ = b
+	1.0
+}
+
+fun PlatformCloseWindow(var b: NativeBackend) {
+	let display = match b.display {
+		.Some(d) => d
+		.None => return
+	}
+	if let .Some(ctx) = b.glxCtx {
+		if let .Some(destroySym) = b.api.glxDestroyContext {
+			let destroyFn = destroySym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+			// SAFETY: Destroys live `GLXContext` once before closing display.
+			unsafe {
+				destroyFn.Call(display, ctx)
+			}
+		}
+		b.glxCtx = .None
+	}
+	if b.windowId != 0u64 {
+		let destroyWin = b.api.xDestroyWindow.AsFunc[(*ffi.CVoid, U64) -> I32]()
+		// SAFETY: Destroys live X11 window once.
+		_ = unsafe { destroyWin.Call(display, b.windowId) }
+		b.windowId = 0u64
+	}
+	let closeDisp = b.api.xCloseDisplay.AsFunc[(*ffi.CVoid) -> I32]()
+	// SAFETY: Closes X11 display connection once.
+	_ = unsafe { closeDisp.Call(display) }
+	b.display = .None
+}
