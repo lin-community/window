@@ -5,7 +5,7 @@
 
 import core.ffi
 import core.mem
-import std.alloc
+import core.alloc
 
 fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
 	let api = b.api
@@ -187,7 +187,7 @@ fun PlatformPresentRgba(
 	width: I32,
 	height: I32,
 	strideBytes: I32,
-	var scratch: List[U8]
+	var scratch: List[U8],
 ) -> Unit ! WindowError {
 	let api = b.api
 	let layer = match b.layer {
@@ -254,7 +254,7 @@ fun PlatformPresentRgba(
 			provider,
 			.None,
 			0u8,
-			CG_RENDERING_INTENT_DEFAULT
+			CG_RENDERING_INTENT_DEFAULT,
 		)
 	}
 	// SAFETY: `CGImageCreate` retains `provider` if non-null; release our ref unconditionally.

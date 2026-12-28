@@ -29,7 +29,7 @@ fun PlatformPresentRgba(
 	width: I32,
 	height: I32,
 	strideBytes: I32,
-	var scratch: List[U8]
+	var scratch: List[U8],
 ) -> Unit ! WindowError {
 	_ = b
 	_ = pixels

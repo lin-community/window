@@ -94,7 +94,7 @@ fun X11OptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
 }
 
 fun GetX11Registry() -> dynload.SafeRegistry[X11Api] {
-	gX11RegLock.With(() => {
+	gX11RegLock.With { =>
 		match gX11RegSlot.TryRecv() {
 			.Ok(reg) => {
 				_ = gX11RegSlot.TrySend(reg)
@@ -106,7 +106,7 @@ fun GetX11Registry() -> dynload.SafeRegistry[X11Api] {
 				reg
 			}
 		}
-	})
+	}
 }
 
 fun ResolveX11Api(x11: dynload.DynHandle, path: String) -> X11Api ! dynload.DynError {
@@ -268,25 +268,23 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		_ = unsafe { closeDisp.Call(display) }
 		return .Err(WindowError.New(.WindowCreateFailed, "XCreateSimpleWindow returned 0"))
 	}
-	_ = WithCStringI64(cfg.title, (ctitle) => {
-		// SAFETY: `ctitle` is NUL-terminated for synchronous `XStoreName`.
+	_ = WithCStringI64(cfg.title) { ctitle =>
 		unsafe {
 			storeName.Call(display, winId, ctitle) as I64
 		}
-	})
+	}
 	let mask = X11_KEY_PRESS_MASK | X11_KEY_RELEASE_MASK | X11_BUTTON_PRESS_MASK |
 		X11_BUTTON_RELEASE_MASK | X11_POINTER_MOTION_MASK | X11_STRUCTURE_NOTIFY_MASK |
 		X11_FOCUS_CHANGE_MASK
 	// SAFETY: Registers standard X11 event mask on live window.
 	_ = unsafe { selectInput.Call(display, winId, mask) }
-	let wmDelete = WithCStringI64("WM_DELETE_WINDOW", (cname) => {
-		// SAFETY: `cname` is NUL-terminated for `XInternAtom`.
+	let wmDelete = WithCStringI64("WM_DELETE_WINDOW") { cname =>
 		unsafe {
 			internAtom.Call(display, cname, 0 as I32) as I64
 		}
-	}) as U64
+	} as U64
 	if wmDelete != 0u64 {
-		var atomArr: Array[U64, 1] = [wmDelete]
+		let atomArr: Array[U64, 1] = [wmDelete]
 		// SAFETY: Stack array holds one valid `Atom` for `XSetWMProtocols`.
 		_ = unsafe {
 			setProtocols.Call(display, winId, atomArr.AsPtr(), 1 as I32)
@@ -315,7 +313,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			.None => return .Err(WindowError.New(.ContextCreateFailed, "glXMakeCurrent unavailable"))
 		}
 		// GLX_RGBA(4), GLX_DOUBLEBUFFER(5), GLX_DEPTH_SIZE(12), 24, None(0)
-		var attribs: Array[I32, 5] = [4 as I32, 5 as I32, 12 as I32, 24 as I32, 0 as I32]
+		let attribs: Array[I32, 5] = [4 as I32, 5 as I32, 12 as I32, 24 as I32, 0 as I32]
 		let chooseFn = chooseSym.AsFunc[(*ffi.CVoid, I32, *I32) -> ?*ffi.CVoid]()
 		let createFn = createSym.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid, I32) -> ?*ffi.CVoid]()
 		let makeCurFn = makeCurSym.AsFunc[(*ffi.CVoid, U64, *ffi.CVoid) -> I32]()
@@ -468,7 +466,7 @@ fun PlatformPresentRgba(
 	width: I32,
 	height: I32,
 	strideBytes: I32,
-	var scratch: List[U8]
+	var scratch: List[U8],
 ) -> Unit ! WindowError {
 	let display = match b.display {
 		.Some(d) => d
@@ -502,7 +500,7 @@ fun PlatformPresentRgba(
 				width as U32,
 				height as U32,
 				32 as I32,
-				width * 4 as I32
+				width * 4 as I32,
 			)
 		} {
 			.Some(img) => img
@@ -520,7 +518,7 @@ fun PlatformPresentRgba(
 				0 as I32,
 				0 as I32,
 				width as U32,
-				height as U32
+				height as U32,
 			)
 		}
 		if let .Some(freeSym) = b.api.xFree {

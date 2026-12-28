@@ -11,7 +11,7 @@ pub fun ValidateRgbaBounds(
 	width: I32,
 	height: I32,
 	strideBytes: I32,
-	maxPixelsBytes: I64
+	maxPixelsBytes: I64,
 ) -> I64 ! WindowError {
 	if width <= 0 as I32 || height <= 0 as I32 {
 		return .Err(WindowError.New(.SurfaceBoundsExceeded, "surface width and height must be > 0"))
@@ -118,7 +118,7 @@ pub fun ConvertRgbaToBgraInto(
 	width: I32,
 	height: I32,
 	strideBytes: I32,
-	var dst: List[U8]
+	var dst: List[U8],
 ) -> Unit ! WindowError {
 	let tightBytes = try ValidateRgbaBounds(src.Len(), width, height, strideBytes, DEFAULT_MAX_PIXELS_BYTES)
 	EnsureByteListLen(var dst, tightBytes)
@@ -194,7 +194,7 @@ pub fun UnpackRgbaU32Into(
 	width: I32,
 	height: I32,
 	maxPixelsBytes: I64,
-	var dst: List[U8]
+	var dst: List[U8],
 ) -> Unit ! WindowError {
 	if width <= 0 as I32 || height <= 0 as I32 {
 		return .Err(WindowError.New(.SurfaceBoundsExceeded, "surface width and height must be > 0"))

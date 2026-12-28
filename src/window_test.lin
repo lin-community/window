@@ -20,7 +20,7 @@ fun ConvertRgbaToBgraNaive(src: Slice[U8], width: I32, height: I32, strideBytes:
 	let w = width as I64
 	let h = height as I64
 	let stride = strideBytes as I64
-	var out: List[U8] = List[U8].WithCapacity(w * h * 4)
+	let out: List[U8] = List[U8].WithCapacity(w * h * 4)
 	var y: I64 = 0
 	for y < h {
 		var x: I64 = 0
@@ -55,7 +55,7 @@ fun TestConcurrentWindowAccessAndCloseRace(t: ^testing.Test) {
 	let workers = 4
 	var wIdx = 0
 	for wIdx < workers {
-		var copyWin = win
+		let copyWin = win
 		let isCloser = wIdx == 3
 		let ch = done
 		_ = spawn {
@@ -197,7 +197,7 @@ fun TestMockAllTwelveEventVariantsAndFifo(t: ^testing.Test) {
 		WindowEvent.MouseDown{ button: .Left; x: 12.5; y: 34.5 },
 		WindowEvent.MouseUp{ button: .X2; x: 12.5; y: 34.5 },
 		WindowEvent.MouseWheel{ deltaX: 0.25; deltaY: -1.5 },
-		WindowEvent.EventsDropped{ count: 3 }
+		WindowEvent.EventsDropped{ count: 3 },
 	]
 	var i: I64 = 0
 	for i < events.Len() {
@@ -348,7 +348,7 @@ fun TestPresentRgbaAndRgbaU32(t: ^testing.Test) {
 	// 2x2 with 3 bytes padding per row (stride = 11).
 	let strided: List[U8] = [
 		1u8, 2u8, 3u8, 255u8, 4u8, 5u8, 6u8, 255u8, 99u8, 99u8, 99u8, 7u8, 8u8, 9u8, 255u8, 10u8,
-		11u8, 12u8, 255u8, 88u8, 88u8, 88u8
+		11u8, 12u8, 255u8, 88u8, 88u8, 88u8,
 	]
 	match win.PresentRgba(strided.AsSlice(), 2 as I32, 2 as I32, 11 as I32) {
 		.Ok(_) => {}
@@ -373,7 +373,7 @@ fun TestConvertRgbaToBgraDifferential300(t: ^testing.Test) {
 		let pad = (NextRandU32(var rng) % 13u32) as I32
 		let stride = w * 4 as I32 + pad
 		let srcLen = (h - 1 as I32) as I64 * stride as I64 + w as I64 * 4
-		var src: List[U8] = List[U8].WithCapacity(srcLen)
+		let src: List[U8] = List[U8].WithCapacity(srcLen)
 		var i: I64 = 0
 		for i < srcLen {
 			src.Push((NextRandU32(var rng) & 0xFFu32) as U8)
@@ -432,7 +432,7 @@ fun TestAdversarialConfigAndBounds(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected InvalidConfig for NUL title")
 		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
 	}
-	var longSb = StringBuilder.New()
+	let longSb = StringBuilder.New()
 	var li = 0
 	for li < 1025 {
 		longSb.AppendByte(65u8)
@@ -478,7 +478,7 @@ fun TestAdversarialConfigAndBounds(t: ^testing.Test) {
 	defer {
 		win.Close()
 	}
-	var exact: List[U8] = List[U8].WithCapacity(32)
+	let exact: List[U8] = List[U8].WithCapacity(32)
 	var k = 0
 	for k < 32 {
 		exact.Push(128u8)
@@ -488,7 +488,7 @@ fun TestAdversarialConfigAndBounds(t: ^testing.Test) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("exact maxPixelsBytes should pass: " + e.ToString())
 	}
-	var over: List[U8] = List[U8].WithCapacity(48)
+	let over: List[U8] = List[U8].WithCapacity(48)
 	k = 0
 	for k < 48 {
 		over.Push(128u8)
@@ -602,7 +602,7 @@ fun TestStressMockPresent1000Frames(t: ^testing.Test) {
 	let h = 240 as I32
 	let stride = w * 4 as I32
 	let bytes = stride as I64 * h as I64
-	var frame: List[U8] = List[U8].WithCapacity(bytes)
+	let frame: List[U8] = List[U8].WithCapacity(bytes)
 	var i: I64 = 0
 	for i < bytes {
 		frame.Push((i & 0xFF) as U8)

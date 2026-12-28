@@ -2,7 +2,7 @@
 
 import core.ffi
 import dynload
-import std.alloc
+import core.alloc
 import std.ffi as sffi
 
 const MAX_WINDOW_DIM: I32 = 16384 as I32
@@ -267,7 +267,7 @@ fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With(() => {
+	gCStringFallbackLock.With { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
@@ -278,7 +278,7 @@ fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 			}
 			.None => .None
 		}
-	})
+	}
 }
 
 fun WithCStringI64(s: String, op: (*U8) -> I64) -> I64 {
@@ -295,7 +295,7 @@ fun WithCStringI64(s: String, op: (*U8) -> I64) -> I64 {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With(() => {
+	gCStringFallbackLock.With { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
@@ -306,5 +306,5 @@ fun WithCStringI64(s: String, op: (*U8) -> I64) -> I64 {
 			}
 			.None => -1
 		}
-	})
+	}
 }

@@ -52,7 +52,7 @@ fun MockDrainEvents(m: ^MockWindowState, maxEventsPerPoll: I64) -> List[WindowEv
 	} else {
 		total
 	}
-	var out: List[WindowEvent] = List[WindowEvent].WithCapacity(if total > maxEventsPerPoll {
+	let out: List[WindowEvent] = List[WindowEvent].WithCapacity(if total > maxEventsPerPoll {
 		cap + 1
 	} else {
 		cap
@@ -75,7 +75,7 @@ fun MockPresentRgba(
 	width: I32,
 	height: I32,
 	strideBytes: I32,
-	tightBytes: I64
+	tightBytes: I64,
 ) -> Unit ! WindowError {
 	if let .Some(kind) = m.failPresent {
 		m.failPresent = .None

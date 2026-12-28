@@ -5,9 +5,8 @@
 @file:When(BuildTarget.OS == .MacOS)
 
 import core.ffi
-import core.mem
 import dynload
-import std.alloc
+import core.alloc
 
 // NSWindowStyleMask
 const NS_STYLE_BORDERLESS: U64 = 0u64
@@ -81,7 +80,7 @@ let gMacAppReadyLock: dynload.LoaderLock = dynload.LoaderLock.New()
 let gMacAppReadySlot: Channel[Bool] = Channel[Bool].New(1)
 
 fun GetMacRegistry() -> dynload.SafeRegistry[MacWindowApi] {
-	gMacRegLock.With(() => {
+	gMacRegLock.With { =>
 		match gMacRegSlot.TryRecv() {
 			.Ok(reg) => {
 				_ = gMacRegSlot.TrySend(reg)
@@ -93,11 +92,11 @@ fun GetMacRegistry() -> dynload.SafeRegistry[MacWindowApi] {
 				reg
 			}
 		}
-	})
+	}
 }
 
 fun MacMarkAppLaunched() -> Bool {
-	gMacAppReadyLock.With(() => {
+	gMacAppReadyLock.With { =>
 		match gMacAppReadySlot.TryRecv() {
 			.Ok(done) => {
 				_ = gMacAppReadySlot.TrySend(done)
@@ -108,7 +107,7 @@ fun MacMarkAppLaunched() -> Bool {
 				false
 			}
 		}
-	})
+	}
 }
 
 @NoGC
@@ -166,13 +165,13 @@ fun LoadMacWindowApi() -> MacWindowApi ! WindowError {
 fun MacClass(api: MacWindowApi, name: String) -> ?*ffi.CVoid {
 	let fn = api.objcGetClass.AsFunc[(*U8) -> ?*ffi.CVoid]()
 	// SAFETY: `objc_getClass` takes a NUL-terminated C string valid for the call.
-	WithCStringPtr(name, (c) => unsafe { fn.Call(c) })
+	WithCStringPtr(name, c => unsafe { fn.Call(c) })
 }
 
 fun MacSel(api: MacWindowApi, name: String) -> ?*ffi.CVoid {
 	let fn = api.selRegisterName.AsFunc[(*U8) -> ?*ffi.CVoid]()
 	// SAFETY: `sel_registerName` takes a NUL-terminated C string valid for the call.
-	WithCStringPtr(name, (c) => unsafe { fn.Call(c) })
+	WithCStringPtr(name, c => unsafe { fn.Call(c) })
 }
 
 fun MacNSString(api: MacWindowApi, text: String) -> ?*ffi.CVoid {
@@ -186,7 +185,7 @@ fun MacNSString(api: MacWindowApi, text: String) -> ?*ffi.CVoid {
 	}
 	let msg = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *U8) -> ?*ffi.CVoid]()
 	// SAFETY: Non-variadic `objc_msgSend` matches `+[NSString stringWithUTF8String:]`.
-	WithCStringPtr(text, (c) => unsafe { msg.Call(cls, sel, c) })
+	WithCStringPtr(text, c => unsafe { msg.Call(cls, sel, c) })
 }
 
 fun MacRelease(api: MacWindowApi, obj: ?*ffi.CVoid) {
@@ -301,9 +300,9 @@ fun MacCreateGlContext(api: MacWindowApi, view: *ffi.CVoid) -> ?*ffi.CVoid {
 	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
 	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
 
-	var attrs: Array[U32, 7] = [
+	let attrs: Array[U32, 7] = [
 		NS_GL_PFA_OPENGL_PROFILE, NS_GL_PROFILE_3_2_CORE, NS_GL_PFA_DOUBLE_BUFFER,
-		NS_GL_PFA_DEPTH_SIZE, 24u32, 0u32, 0u32
+		NS_GL_PFA_DEPTH_SIZE, 24u32, 0u32, 0u32,
 	]
 	// SAFETY: Non-variadic `objc_msgSend` matches `NSOpenGLPixelFormat alloc/initWithAttributes:`.
 	let pfAlloc = match unsafe { msg0.Call(pfCls, selAlloc) } {
@@ -421,7 +420,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			cfg.height as F64,
 			styleMask,
 			NS_BACKING_BUFFERED,
-			0u8
+			0u8,
 		)
 	} {
 		.Some(w) => w

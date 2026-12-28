@@ -194,7 +194,7 @@ fun WinOptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
 }
 
 fun GetWinRegistry() -> dynload.SafeRegistry[Win32Api] {
-	gWinRegLock.With(() => {
+	gWinRegLock.With { =>
 		match gWinRegSlot.TryRecv() {
 			.Ok(reg) => {
 				_ = gWinRegSlot.TrySend(reg)
@@ -206,7 +206,7 @@ fun GetWinRegistry() -> dynload.SafeRegistry[Win32Api] {
 				reg
 			}
 		}
-	})
+	}
 }
 
 fun ResolveWin32Api(user32: dynload.DynHandle, path: String) -> Win32Api ! dynload.DynError {
@@ -435,13 +435,13 @@ fun WinCreateGlContext(api: Win32Api, hdc: *ffi.CVoid, cfg: WindowConfig) -> ?*f
 	if let .Some(getProcSym) = api.wglGetProcAddress {
 		let getProcFn = getProcSym.AsFunc[(*U8) -> ?*ffi.CVoid]()
 		// SAFETY: Queries WGL extension entry point with NUL-terminated name while context is current.
-		let extPtr = WithCStringPtr("wglCreateContextAttribsARB", (cname) => unsafe { getProcFn.Call(cname) })
+		let extPtr = WithCStringPtr("wglCreateContextAttribsARB", cname => unsafe { getProcFn.Call(cname) })
 		if let .Some(fnPtr) = extPtr {
 			let createAttribs = fnPtr as ffi.CFunc[(*ffi.CVoid, ?*ffi.CVoid, *I32) -> ?*ffi.CVoid]
 			var attribs: Array[I32, 7] = [
 				WGL_CONTEXT_MAJOR_VERSION_ARB, cfg.glMajor, WGL_CONTEXT_MINOR_VERSION_ARB,
 				cfg.glMinor, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
-				0 as I32
+				0 as I32,
 			]
 			// SAFETY: Upgrades legacy context to requested OpenGL Core Profile via WGL ARB extension.
 			if let .Some(coreCtx) = unsafe { createAttribs.Call(hdc, .None, attribs.AsPtr()) } {
@@ -468,7 +468,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	if !gWinClassReady.Load() {
 		let regFn = api.registerClassExA.AsFunc[(*WinWndClassExA) -> U16]()
 		let getErrFn = api.getLastError.AsFunc[() -> U32]()
-		let regOk = WithCStringI64(className, (cname) => {
+		let regOk = WithCStringI64(className) { cname =>
 			var wc = WinWndClassExA{
 				cbSize: 80u32
 				style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC
@@ -483,8 +483,10 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 				lpszClassName: .Some(cname)
 				hIconSm: .None
 			}
-			// SAFETY: Stack `wc` and NUL-terminated `cname` live for the synchronous `RegisterClassExA` call.
-			let atom = unsafe { regFn.Call(&wc) }
+			let atom = unsafe {
+				// SAFETY: Stack `wc` and NUL-terminated `cname` live for the synchronous `RegisterClassExA` call.
+				regFn.Call(&wc)
+			}
 			if atom == 0u16 {
 				let errCode = unsafe { getErrFn.Call() }
 				if errCode != ERROR_CLASS_ALREADY_EXISTS {
@@ -492,7 +494,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 				}
 			}
 			0
-		})
+		}
 		if regOk != 0 {
 			return .Err(WindowError.WithCode(.WindowCreateFailed, regOk as I32, "RegisterClassExA failed"))
 		}
@@ -506,9 +508,8 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		WS_FIXED_WINDOW
 	}
 	let createFn = api.createWindowExA.AsFunc[(U32, *U8, *U8, U32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
-	let hwndOpt = WithCStringPtr(className, (ccls) => {
-		WithCStringPtr(cfg.title, (ctitle) => {
-			// SAFETY: Valid NUL-terminated class name and title strings for `CreateWindowExA`.
+	let hwndOpt = WithCStringPtr(className) { ccls =>
+		WithCStringPtr(cfg.title) { ctitle =>
 			unsafe {
 				createFn.Call(
 					0u32,
@@ -522,11 +523,11 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 					.None,
 					.None,
 					hInst,
-					.None
+					.None,
 				)
 			}
-		})
-	})
+		}
+	}
 	let hwnd = match hwndOpt {
 		.Some(h) => h
 		.None => return .Err(WindowError.New(.WindowCreateFailed, "CreateWindowExA returned null"))

@@ -123,7 +123,7 @@ fun PlatformPresentRgba(
 	width: I32,
 	height: I32,
 	strideBytes: I32,
-	var scratch: List[U8]
+	var scratch: List[U8],
 ) -> Unit ! WindowError {
 	let hdc = match b.hdc {
 		.Some(d) => d
@@ -165,7 +165,7 @@ fun PlatformPresentRgba(
 				scratch.AsPtr(),
 				&bi,
 				DIB_RGB_COLORS,
-				SRCCOPY
+				SRCCOPY,
 			)
 		}
 		if drawn == 0 as I32 {
