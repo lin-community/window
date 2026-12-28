@@ -1,5 +1,6 @@
 //! RGBA8888 pixel buffer validation, overflow protection, and zero-alloc conversion kernels.
 
+import core.bits
 import core.mem
 
 const I64_MAX_VAL: I64 = 9223372036854775807
@@ -76,7 +77,8 @@ fun ConvertRgbaToBgraRaw(src: Slice[U8], width: I32, height: I32, strideBytes: I
 	}
 	fixed (src, dst) {
 		// SAFETY: Bounds above guarantee `srcPtr` is valid for `[0, (h-1)*stride + rowBytes)`
-		// and `dstPtr` is valid for `[0, tightBytes)`; `fixed` pins both buffers against GC relocation.
+		// and `dstPtr` is valid for `[0, tightBytes)`; loop guards check `rowBytes - col >= 8`
+		// / `rowBytes - col >= 4` before every unaligned word access.
 		unsafe {
 			let srcPtr = src.AsPtr()
 			let dstPtr = dst.AsPtr()
@@ -84,21 +86,19 @@ fun ConvertRgbaToBgraRaw(src: Slice[U8], width: I32, height: I32, strideBytes: I
 			var dstRow: I64 = 0
 			var srcRow: I64 = 0
 			for y < h {
-				var x: I64 = 0
-				var si = srcRow
-				var di = dstRow
-				for x < w {
-					let r = srcPtr[si]
-					let g = srcPtr[si + 1]
-					let b = srcPtr[si + 2]
-					let a = srcPtr[si + 3]
-					dstPtr[di] = b
-					dstPtr[di + 1] = g
-					dstPtr[di + 2] = r
-					dstPtr[di + 3] = a
-					si += 4
-					di += 4
-					x += 1
+				var col: I64 = 0
+				for rowBytes - col >= 8 {
+					let px = mem.ReadUnaligned[U64]((srcPtr + srcRow + col) as *U64)
+					let swapped = (px & 0xFF00FF00FF00FF00u64) | ((px & 0x00FF000000FF0000u64) >> 16u64) |
+						((px & 0x000000FF000000FFu64) << 16u64)
+					mem.WriteUnaligned[U64]((dstPtr + dstRow + col) as *U64, swapped)
+					col += 8
+				}
+				if rowBytes - col >= 4 {
+					let px = mem.ReadUnaligned[U32]((srcPtr + srcRow + col) as *U32)
+					let swapped = (px & 0xFF00FF00u32) | ((px & 0x00FF0000u32) >> 16u32) |
+						((px & 0x000000FFu32) << 16u32)
+					mem.WriteUnaligned[U32]((dstPtr + dstRow + col) as *U32, swapped)
 				}
 				srcRow += stride
 				dstRow += rowBytes
@@ -176,11 +176,7 @@ fun UnpackRgbaU32Raw(src: Slice[U32], count: I64, var dst: List[U8]) {
 			var i: I64 = 0
 			var di: I64 = 0
 			for i < count {
-				let px = srcPtr[i]
-				dstPtr[di] = ((px >> 24) & 0xFFu32) as U8
-				dstPtr[di + 1] = ((px >> 16) & 0xFFu32) as U8
-				dstPtr[di + 2] = ((px >> 8) & 0xFFu32) as U8
-				dstPtr[di + 3] = (px & 0xFFu32) as U8
+				mem.WriteUnaligned[U32]((dstPtr + di) as *U32, bits.SwapBytes32(srcPtr[i]))
 				i += 1
 				di += 4
 			}
