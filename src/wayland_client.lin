@@ -1,0 +1,290 @@
+//! Cross-platform dynamic `libwayland-client.so.0` + `xdg-shell` protocol loader.
+//!
+//! Used by `backend_linux_wayland.lin` on Linux desktop sessions (with automatic X11 fallback)
+//! and directly testable against native C Wayland client shims via `LIN_WAYLAND_LIB`.
+
+import core.ffi
+import dynload
+
+// Core Wayland & xdg-shell protocol request opcodes
+pub const WL_DISPLAY_SYNC_OPCODE: U32 = 0u32
+pub const WL_DISPLAY_GET_REGISTRY_OPCODE: U32 = 1u32
+pub const WL_COMPOSITOR_CREATE_SURFACE_OPCODE: U32 = 0u32
+pub const WL_SURFACE_ATTACH_OPCODE: U32 = 1u32
+pub const WL_SURFACE_DAMAGE_BUFFER_OPCODE: U32 = 9u32
+pub const WL_SURFACE_COMMIT_OPCODE: U32 = 6u32
+pub const WL_SURFACE_SET_BUFFER_SCALE_OPCODE: U32 = 8u32
+pub const XDG_WM_BASE_GET_XDG_SURFACE_OPCODE: U32 = 2u32
+pub const XDG_WM_BASE_PONG_OPCODE: U32 = 3u32
+pub const XDG_SURFACE_GET_TOPLEVEL_OPCODE: U32 = 1u32
+pub const XDG_SURFACE_ACK_CONFIGURE_OPCODE: U32 = 4u32
+pub const XDG_TOPLEVEL_SET_TITLE_OPCODE: U32 = 2u32
+pub const XDG_TOPLEVEL_SET_APP_ID_OPCODE: U32 = 3u32
+pub const WL_MARSHAL_FLAG_DESTROY: U32 = 1u32
+
+/// Resolved dynamic `libwayland-client.so.0` symbol table.
+pub struct WaylandClientApi {
+	pub libraryPath: String
+	pub handle: dynload.DynHandle
+	pub displayConnect: dynload.DynSymbol
+	pub displayDisconnect: dynload.DynSymbol
+	pub displayDispatch: dynload.DynSymbol
+	pub displayDispatchPending: dynload.DynSymbol
+	pub displayFlush: dynload.DynSymbol
+	pub displayRoundtrip: dynload.DynSymbol
+	pub displayGetFd: ?dynload.DynSymbol
+	pub displayPrepareRead: ?dynload.DynSymbol
+	pub displayReadEvents: ?dynload.DynSymbol
+	pub displayCancelRead: ?dynload.DynSymbol
+	pub proxyMarshalFlags: ?dynload.DynSymbol
+	pub proxyAddListener: ?dynload.DynSymbol
+	pub proxyDestroy: ?dynload.DynSymbol
+	pub proxyGetVersion: ?dynload.DynSymbol
+	pub proxySetUserData: ?dynload.DynSymbol
+	pub proxyGetUserData: ?dynload.DynSymbol
+}
+
+/// Resolves ordered candidate paths for `libwayland-client.so.0`, honoring `LIN_WAYLAND_LIB`.
+pub fun ResolveWaylandLibraryCandidates(explicitPath: String) -> List[String] {
+	dynload.ResolveCandidates(explicitPath, "LIN_WAYLAND_LIB", [
+		"libwayland-client.so.0",
+		"libwayland-client.so",
+		"/usr/lib/x86_64-linux-gnu/libwayland-client.so.0",
+		"/usr/lib/aarch64-linux-gnu/libwayland-client.so.0",
+		"/usr/lib64/libwayland-client.so.0",
+	])
+}
+
+fun WlOptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
+	match dynload.Sym(handle, name) {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+}
+
+/// Loads `libwayland-client.so.0` from `explicitPath`, `LIN_WAYLAND_LIB`, or standard Linux paths.
+pub fun LoadWaylandClientApi(explicitPath: String) -> WaylandClientApi ! WindowError {
+	let cands = ResolveWaylandLibraryCandidates(explicitPath)
+	var firstErr: ?dynload.DynError = .None
+	var i: I64 = 0
+	for i < cands.Len() {
+		let cand = cands[i]
+		match dynload.Open(cand) {
+			.Ok(h) => {
+				let sConn = match dynload.Sym(h, "wl_display_connect") {
+					.Ok(s) => s
+					.Err(e) => {
+						dynload.Close(h)
+						if firstErr == .None {
+							firstErr = .Some(e)
+						}
+						i += 1
+						continue
+					}
+				}
+				let sDisc = match dynload.Sym(h, "wl_display_disconnect") {
+					.Ok(s) => s
+					.Err(e) => {
+						dynload.Close(h)
+						if firstErr == .None {
+							firstErr = .Some(e)
+						}
+						i += 1
+						continue
+					}
+				}
+				let sDisp = match dynload.Sym(h, "wl_display_dispatch") {
+					.Ok(s) => s
+					.Err(e) => {
+						dynload.Close(h)
+						if firstErr == .None {
+							firstErr = .Some(e)
+						}
+						i += 1
+						continue
+					}
+				}
+				let sPend = match dynload.Sym(h, "wl_display_dispatch_pending") {
+					.Ok(s) => s
+					.Err(e) => {
+						dynload.Close(h)
+						if firstErr == .None {
+							firstErr = .Some(e)
+						}
+						i += 1
+						continue
+					}
+				}
+				let sFlush = match dynload.Sym(h, "wl_display_flush") {
+					.Ok(s) => s
+					.Err(e) => {
+						dynload.Close(h)
+						if firstErr == .None {
+							firstErr = .Some(e)
+						}
+						i += 1
+						continue
+					}
+				}
+				let sRt = match dynload.Sym(h, "wl_display_roundtrip") {
+					.Ok(s) => s
+					.Err(e) => {
+						dynload.Close(h)
+						if firstErr == .None {
+							firstErr = .Some(e)
+						}
+						i += 1
+						continue
+					}
+				}
+				return .Ok(WaylandClientApi{
+					libraryPath: cand
+					handle: h
+					displayConnect: sConn
+					displayDisconnect: sDisc
+					displayDispatch: sDisp
+					displayDispatchPending: sPend
+					displayFlush: sFlush
+					displayRoundtrip: sRt
+					displayGetFd: WlOptSym(h, "wl_display_get_fd")
+					displayPrepareRead: WlOptSym(h, "wl_display_prepare_read")
+					displayReadEvents: WlOptSym(h, "wl_display_read_events")
+					displayCancelRead: WlOptSym(h, "wl_display_cancel_read")
+					proxyMarshalFlags: WlOptSym(h, "wl_proxy_marshal_flags")
+					proxyAddListener: WlOptSym(h, "wl_proxy_add_listener")
+					proxyDestroy: WlOptSym(h, "wl_proxy_destroy")
+					proxyGetVersion: WlOptSym(h, "wl_proxy_get_version")
+					proxySetUserData: WlOptSym(h, "wl_proxy_set_user_data")
+					proxyGetUserData: WlOptSym(h, "wl_proxy_get_user_data")
+				})
+			}
+			.Err(e) => {
+				if firstErr == .None {
+					firstErr = .Some(e)
+				}
+			}
+		}
+		i += 1
+	}
+	match firstErr {
+		.Some(e) => .Err(MapDynError(e))
+		.None => .Err(WindowError.New(.LibraryNotFound, "unable to load libwayland-client.so.0"))
+	}
+}
+
+def WaylandClientApi {
+	/// Connects to a Wayland display (`displayName == ""` connects via `$WAYLAND_DISPLAY`).
+	pub fun Connect(self, displayName: String) -> ?*ffi.CVoid {
+		let fnConn = self.displayConnect.AsFunc[(?*U8) -> ?*ffi.CVoid]()
+		if displayName.Len() == 0 {
+			// SAFETY: Passing NULL connects to the default Wayland display socket.
+			return unsafe { fnConn.Call(.None) }
+		}
+		WithCStringPtr(displayName, cname => unsafe { fnConn.Call(.Some(cname)) })
+	}
+
+	/// Disconnects a live `wl_display*`.
+	pub fun Disconnect(self, display: *ffi.CVoid) {
+		let fnDisc = self.displayDisconnect.AsFunc[(*ffi.CVoid) -> Unit]()
+		// SAFETY: `display` was returned by `wl_display_connect` and is disconnected once.
+		unsafe {
+			fnDisc.Call(display)
+		}
+	}
+
+	/// Executes `wl_display_roundtrip` on a live `wl_display*`.
+	pub fun Roundtrip(self, display: *ffi.CVoid) -> I32 {
+		let fnRt = self.displayRoundtrip.AsFunc[(*ffi.CVoid) -> I32]()
+		unsafe {
+			fnRt.Call(display)
+		}
+	}
+
+	/// Dispatches queued Wayland events without blocking (`wl_display_dispatch_pending`).
+	pub fun DispatchPending(self, display: *ffi.CVoid) -> I32 {
+		let fnPend = self.displayDispatchPending.AsFunc[(*ffi.CVoid) -> I32]()
+		unsafe {
+			fnPend.Call(display)
+		}
+	}
+
+	/// Flushes outbound Wayland requests (`wl_display_flush`).
+	pub fun Flush(self, display: *ffi.CVoid) -> I32 {
+		let fnFlush = self.displayFlush.AsFunc[(*ffi.CVoid) -> I32]()
+		unsafe {
+			fnFlush.Call(display)
+		}
+	}
+
+	/// Queries `wl_display_get_fd` if resolved (`-1` otherwise).
+	pub fun GetFd(self, display: *ffi.CVoid) -> I32 {
+		match self.displayGetFd {
+			.Some(sym) => {
+				let fnFd = sym.AsFunc[(*ffi.CVoid) -> I32]()
+				unsafe {
+					fnFd.Call(display)
+				}
+			}
+			.None => -1 as I32
+		}
+	}
+
+	/// Queries `wl_proxy_get_version` if resolved (`0` otherwise).
+	pub fun ProxyGetVersion(self, proxy: *ffi.CVoid) -> U32 {
+		match self.proxyGetVersion {
+			.Some(sym) => {
+				let fnVer = sym.AsFunc[(*ffi.CVoid) -> U32]()
+				unsafe {
+					fnVer.Call(proxy)
+				}
+			}
+			.None => 0u32
+		}
+	}
+
+	/// Destroys a Wayland proxy object via `wl_proxy_destroy` if resolved.
+	pub fun ProxyDestroy(self, proxy: *ffi.CVoid) {
+		if let .Some(sym) = self.proxyDestroy {
+			let fnDest = sym.AsFunc[(*ffi.CVoid) -> Unit]()
+			unsafe {
+				fnDest.Call(proxy)
+			}
+		}
+	}
+
+	/// Returns the number of resolved Wayland client C ABI symbols.
+	pub fun ResolvedSymbolCount(self) -> I64 {
+		var cnt: I64 = 6
+		if self.displayGetFd != .None {
+			cnt += 1
+		}
+		if self.displayPrepareRead != .None {
+			cnt += 1
+		}
+		if self.displayReadEvents != .None {
+			cnt += 1
+		}
+		if self.displayCancelRead != .None {
+			cnt += 1
+		}
+		if self.proxyMarshalFlags != .None {
+			cnt += 1
+		}
+		if self.proxyAddListener != .None {
+			cnt += 1
+		}
+		if self.proxyDestroy != .None {
+			cnt += 1
+		}
+		if self.proxyGetVersion != .None {
+			cnt += 1
+		}
+		if self.proxySetUserData != .None {
+			cnt += 1
+		}
+		if self.proxyGetUserData != .None {
+			cnt += 1
+		}
+		cnt
+	}
+}

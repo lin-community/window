@@ -38,7 +38,19 @@ const WM_MBUTTONDOWN: U32 = 0x0207u32
 const WM_MBUTTONUP: U32 = 0x0208u32
 const WM_MOUSEWHEEL: U32 = 0x020Au32
 const WM_MOUSEHWHEEL: U32 = 0x020Eu32
+const WM_DROPFILES: U32 = 0x0233u32
+const WM_IME_STARTCOMPOSITION: U32 = 0x010Du32
+const WM_IME_ENDCOMPOSITION: U32 = 0x010Eu32
+const WM_IME_COMPOSITION: U32 = 0x010Fu32
 const WM_DPICHANGED: U32 = 0x02E0u32
+
+// Clipboard / IME / Global memory constants
+const CF_TEXT: U32 = 1u32
+const GMEM_MOVEABLE: U32 = 0x0002u32
+const CFS_POINT: U32 = 0x0002u32
+const CFS_RECT: U32 = 0x0001u32
+const GCS_COMPSTR: U32 = 0x0008u32
+const GCS_RESULTSTR: U32 = 0x0800u32
 
 // GDI / DIB constants
 const BI_RGB: U32 = 0u32
@@ -60,6 +72,21 @@ const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: I32 = 0x0001 as I32
 struct WinPoint {
 	x: I32
 	y: I32
+}
+
+@ReprC
+struct WinRect {
+	left: I32
+	top: I32
+	right: I32
+	bottom: I32
+}
+
+@ReprC
+struct WinCompositionForm {
+	dwStyle: U32
+	ptCurrentPos: WinPoint
+	rcArea: WinRect
 }
 
 @ReprC
@@ -157,6 +184,22 @@ struct Win32Api {
 	setPixelFormat: dynload.DynSymbol
 	getModuleHandleA: dynload.DynSymbol
 	getLastError: dynload.DynSymbol
+	openClipboard: ?dynload.DynSymbol
+	closeClipboard: ?dynload.DynSymbol
+	emptyClipboard: ?dynload.DynSymbol
+	getClipboardData: ?dynload.DynSymbol
+	setClipboardData: ?dynload.DynSymbol
+	globalAlloc: ?dynload.DynSymbol
+	globalLock: ?dynload.DynSymbol
+	globalUnlock: ?dynload.DynSymbol
+	globalFree: ?dynload.DynSymbol
+	immGetContext: ?dynload.DynSymbol
+	immSetCompositionWindow: ?dynload.DynSymbol
+	immGetCompositionStringA: ?dynload.DynSymbol
+	immReleaseContext: ?dynload.DynSymbol
+	dragAcceptFiles: ?dynload.DynSymbol
+	dragQueryFileA: ?dynload.DynSymbol
+	dragFinish: ?dynload.DynSymbol
 	wglCreateContext: ?dynload.DynSymbol
 	wglDeleteContext: ?dynload.DynSymbol
 	wglMakeCurrent: ?dynload.DynSymbol
@@ -172,6 +215,7 @@ struct NativeBackend {
 	width: I32
 	height: I32
 	scale: F64
+	imeRect: ImeCursorRect
 }
 
 struct PlatformOpenResult {
@@ -180,8 +224,8 @@ struct PlatformOpenResult {
 	scale: F64
 }
 
-let gWinRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
-let gWinRegSlot: Channel[dynload.SafeRegistry[Win32Api]] = Channel[dynload.SafeRegistry[Win32Api]].New(1)
+let gWinApiLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gWinApiSlot: Channel[Win32Api] = Channel[Win32Api].New(1)
 let gWinClassReady: atomic.Bool = atomic.Bool.New(false)
 let gWinDefProcAddr: atomic.U64 = atomic.U64.New(0u64)
 let gWinCloseRequested: atomic.Bool = atomic.Bool.New(false)
@@ -193,26 +237,28 @@ fun WinOptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
 	}
 }
 
-fun GetWinRegistry() -> dynload.SafeRegistry[Win32Api] {
-	gWinRegLock.With { =>
-		match gWinRegSlot.TryRecv() {
-			.Ok(reg) => {
-				_ = gWinRegSlot.TrySend(reg)
-				reg
-			}
-			_ => {
-				let reg = dynload.SafeRegistry[Win32Api].New()
-				_ = gWinRegSlot.TrySend(reg)
-				reg
-			}
-		}
-	}
-}
-
 fun ResolveWin32Api(user32: dynload.DynHandle, path: String) -> Win32Api ! dynload.DynError {
 	_ = path
 	let gdi32 = try dynload.Open("gdi32.dll")
 	let kernel32 = try dynload.Open("kernel32.dll")
+	var immGetCtx: ?dynload.DynSymbol = .None
+	var immSetComp: ?dynload.DynSymbol = .None
+	var immGetComp: ?dynload.DynSymbol = .None
+	var immRelCtx: ?dynload.DynSymbol = .None
+	if let .Ok(imm32) = dynload.Open("imm32.dll") {
+		immGetCtx = WinOptSym(imm32, "ImmGetContext")
+		immSetComp = WinOptSym(imm32, "ImmSetCompositionWindow")
+		immGetComp = WinOptSym(imm32, "ImmGetCompositionStringA")
+		immRelCtx = WinOptSym(imm32, "ImmReleaseContext")
+	}
+	var dragAccept: ?dynload.DynSymbol = .None
+	var dragQuery: ?dynload.DynSymbol = .None
+	var dragFin: ?dynload.DynSymbol = .None
+	if let .Ok(shell32) = dynload.Open("shell32.dll") {
+		dragAccept = WinOptSym(shell32, "DragAcceptFiles")
+		dragQuery = WinOptSym(shell32, "DragQueryFileA")
+		dragFin = WinOptSym(shell32, "DragFinish")
+	}
 	var wglCreate: ?dynload.DynSymbol = .None
 	var wglDelete: ?dynload.DynSymbol = .None
 	var wglMakeCur: ?dynload.DynSymbol = .None
@@ -241,6 +287,22 @@ fun ResolveWin32Api(user32: dynload.DynHandle, path: String) -> Win32Api ! dynlo
 		setPixelFormat: try dynload.Sym(gdi32, "SetPixelFormat")
 		getModuleHandleA: try dynload.Sym(kernel32, "GetModuleHandleA")
 		getLastError: try dynload.Sym(kernel32, "GetLastError")
+		openClipboard: WinOptSym(user32, "OpenClipboard")
+		closeClipboard: WinOptSym(user32, "CloseClipboard")
+		emptyClipboard: WinOptSym(user32, "EmptyClipboard")
+		getClipboardData: WinOptSym(user32, "GetClipboardData")
+		setClipboardData: WinOptSym(user32, "SetClipboardData")
+		globalAlloc: WinOptSym(kernel32, "GlobalAlloc")
+		globalLock: WinOptSym(kernel32, "GlobalLock")
+		globalUnlock: WinOptSym(kernel32, "GlobalUnlock")
+		globalFree: WinOptSym(kernel32, "GlobalFree")
+		immGetContext: immGetCtx
+		immSetCompositionWindow: immSetComp
+		immGetCompositionStringA: immGetComp
+		immReleaseContext: immRelCtx
+		dragAcceptFiles: dragAccept
+		dragQueryFileA: dragQuery
+		dragFinish: dragFin
 		wglCreateContext: wglCreate
 		wglDeleteContext: wglDelete
 		wglMakeCurrent: wglMakeCur
@@ -251,14 +313,30 @@ fun ResolveWin32Api(user32: dynload.DynHandle, path: String) -> Win32Api ! dynlo
 }
 
 fun LoadWin32Api() -> Win32Api ! WindowError {
-	let reg = GetWinRegistry()
-	if let .Some(api) = reg.Current() {
-		return .Ok(api)
+	gWinApiLock.Acquire()
+	defer {
+		gWinApiLock.Release()
 	}
-	let cands: List[String] = ["user32.dll"]
-	match reg.LoadCandidates(cands, ResolveWin32Api) {
-		.Ok(api) => .Ok(api)
-		.Err(e) => .Err(MapDynError(e))
+	match gWinApiSlot.TryRecv() {
+		.Ok(api) => {
+			_ = gWinApiSlot.TrySend(api)
+			return .Ok(api)
+		}
+		_ => {}
+	}
+	let user32 = match dynload.Open("user32.dll") {
+		.Ok(h) => h
+		.Err(e) => return .Err(MapDynError(e))
+	}
+	match ResolveWin32Api(user32, "user32.dll") {
+		.Ok(api) => {
+			_ = gWinApiSlot.TrySend(api)
+			.Ok(api)
+		}
+		.Err(e) => {
+			dynload.Close(user32)
+			.Err(MapDynError(e))
+		}
 	}
 }
 
@@ -438,7 +516,7 @@ fun WinCreateGlContext(api: Win32Api, hdc: *ffi.CVoid, cfg: WindowConfig) -> ?*f
 		let extPtr = WithCStringPtr("wglCreateContextAttribsARB", cname => unsafe { getProcFn.Call(cname) })
 		if let .Some(fnPtr) = extPtr {
 			let createAttribs = fnPtr as ffi.CFunc[(*ffi.CVoid, ?*ffi.CVoid, *I32) -> ?*ffi.CVoid]
-			var attribs: Array[I32, 7] = [
+			let attribs: Array[I32, 7] = [
 				WGL_CONTEXT_MAJOR_VERSION_ARB, cfg.glMajor, WGL_CONTEXT_MINOR_VERSION_ARB,
 				cfg.glMinor, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
 				0 as I32,
@@ -556,6 +634,13 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			return .Err(WindowError.New(.ContextCreateFailed, "WGL context creation failed"))
 		}
 	}
+	if let .Some(acceptSym) = api.dragAcceptFiles {
+		let acceptFn = acceptSym.AsFunc[(*ffi.CVoid, I32) -> Unit]()
+		// SAFETY: Registers live `HWND` for `WM_DROPFILES` drag-and-drop.
+		unsafe {
+			acceptFn.Call(hwnd, 1 as I32)
+		}
+	}
 	if cfg.visible {
 		let showFn = api.showWindow.AsFunc[(*ffi.CVoid, I32) -> I32]()
 		// SAFETY: Displays live `HWND`.
@@ -585,6 +670,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			width: cfg.width
 			height: cfg.height
 			scale: scale
+			imeRect: ImeCursorRect{}
 		}
 		handle: handle
 		scale: scale

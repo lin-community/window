@@ -6,6 +6,7 @@
 import core.ffi
 import core.mem
 import core.alloc
+import std.ffi as sffi
 
 fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
 	let api = b.api
@@ -169,7 +170,7 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 	if newScale != b.lastScale {
 		b.lastScale = newScale
 		if count < maxEvents {
-			out.Push(WindowEvent.ScaleChanged{ scale: newScale })
+			out.Push(WindowEvent.ScaleFactorChanged{ scale: newScale })
 			count += 1
 		} else {
 			dropped += 1
@@ -285,6 +286,118 @@ fun PlatformPresentRgba(
 
 fun PlatformScaleFactor(b: NativeBackend) -> F64 {
 	MacQueryScale(b.api, b.window)
+}
+
+fun PlatformGetClipboardText(b: NativeBackend) -> String ! WindowError {
+	let api = b.api
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+	let pbCls = match MacClass(api, "NSPasteboard") {
+		.Some(c) => c
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing NSPasteboard class"))
+	}
+	let selGeneral = match MacSel(api, "generalPasteboard") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel generalPasteboard"))
+	}
+	let selStringForType = match MacSel(api, "stringForType:") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel stringForType:"))
+	}
+	let selUtf8 = match MacSel(api, "UTF8String") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel UTF8String"))
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msg1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgUtf8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*U8]()
+	let pb = match unsafe { msg0.Call(pbCls, selGeneral) } {
+		.Some(p) => p
+		.None => return .Ok("")
+	}
+	let pbType = match MacNSString(api, "public.utf8-plain-text") {
+		.Some(t) => t
+		.None => return .Ok("")
+	}
+	let nsStr = match unsafe { msg1.Call(pb, selStringForType, pbType) } {
+		.Some(s) => s
+		.None => return .Ok("")
+	}
+	match unsafe { msgUtf8.Call(nsStr, selUtf8) } {
+		.Some(cptr) => .Ok(unsafe { sffi.StringFromC(cptr) })
+		.None => .Ok("")
+	}
+}
+
+fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! WindowError {
+	let api = b.api
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+	let pbCls = match MacClass(api, "NSPasteboard") {
+		.Some(c) => c
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing NSPasteboard class"))
+	}
+	let selGeneral = match MacSel(api, "generalPasteboard") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel generalPasteboard"))
+	}
+	let selClear = match MacSel(api, "clearContents") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel clearContents"))
+	}
+	let selSet = match MacSel(api, "setString:forType:") {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "missing sel setString:forType:"))
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgI64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I64]()
+	let msgSet = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> U8]()
+	let pb = match unsafe { msg0.Call(pbCls, selGeneral) } {
+		.Some(p) => p
+		.None => return .Err(WindowError.New(.PresentFailed, "NSPasteboard generalPasteboard returned nil"))
+	}
+	let nsText = match MacNSString(api, text) {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.InvalidArgument, "failed to allocate NSString for clipboard"))
+	}
+	let pbType = match MacNSString(api, "public.utf8-plain-text") {
+		.Some(t) => t
+		.None => return .Err(WindowError.New(.InvalidArgument, "failed to allocate pasteboard type NSString"))
+	}
+	_ = unsafe { msgI64.Call(pb, selClear) }
+	let ok = unsafe { msgSet.Call(pb, selSet, nsText, pbType) }
+	if ok == 0u8 {
+		return .Err(WindowError.New(.PresentFailed, "NSPasteboard setString:forType: failed"))
+	}
+	.Ok(.())
+}
+
+fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit ! WindowError {
+	b.imeRect = rect
+	let api = b.api
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+	if let .Some(cls) = MacClass(api, "NSTextInputContext") {
+		if let .Some(selCur) = MacSel(api, "currentInputContext") {
+			let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+			if let .Some(ctx) = unsafe { msg0.Call(cls, selCur) } {
+				if let .Some(selInv) = MacSel(api, "invalidateCharacterCoordinates") {
+					let msgVoid = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+					// SAFETY: Notifies AppKit IME candidate window to re-query updated coordinates.
+					unsafe {
+						msgVoid.Call(ctx, selInv)
+					}
+				}
+			}
+		}
+	}
+	.Ok(.())
 }
 
 fun PlatformCloseWindow(var b: NativeBackend) {

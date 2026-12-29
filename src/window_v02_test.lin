@@ -1,0 +1,241 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.os
+import std.testing
+
+@Test
+fun TestClipboardImeFileDropAndScaleFactorMock(t: ^testing.Test) {
+	var cfg = WindowConfig.Default()
+	cfg.width = 800 as I32
+	cfg.height = 600 as I32
+	var win = match Window.OpenMock(cfg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("OpenMock failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+
+	// 1. Clipboard round-trip + UTF-8 + NUL rejection + fault injection.
+	let emptyClip = match win.GetClipboardText() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("initial GetClipboardText failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(emptyClip, "", "initial mock clipboard is empty")
+	match win.SetClipboardText("hello Lin 你好世界 🚀") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetClipboardText failed: " + e.ToString())
+	}
+	let gotClip = match win.GetClipboardText() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("GetClipboardText failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(gotClip, "hello Lin 你好世界 🚀", "UTF-8 clipboard round-trip")
+
+	// Reject interior NUL bytes.
+	match win.SetClipboardText("abc\0def") {
+		.Ok(_) => t.Fail("clipboard interior NUL must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.InvalidArgument.ToString())
+	}
+
+	// Fault injection on clipboard & IME.
+	match win.SetMockFailNext("clipboard", .PresentFailed) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match win.GetClipboardText() {
+		.Ok(_) => t.Fail("expected injected clipboard fault")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.PresentFailed.ToString())
+	}
+
+	// 2. IME cursor rect validation & persistence.
+	match win.SetImeCursorRect(120 as I32, 240 as I32, 2 as I32, 24 as I32) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetImeCursorRect failed: " + e.ToString())
+	}
+	let rect = win.ImeCursorRect()
+	t.Equal(rect.x, 120 as I32, "ime x")
+	t.Equal(rect.y, 240 as I32, "ime y")
+	t.Equal(rect.width, 2 as I32, "ime width")
+	t.Equal(rect.height, 24 as I32, "ime height")
+	match win.SetImeCursorRect(0 as I32, 0 as I32, -1 as I32, 10 as I32) {
+		.Ok(_) => t.Fail("negative IME width must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.InvalidArgument.ToString())
+	}
+
+	// 3. IME Preedit / Commit, FileDrop, ScaleFactorChanged events.
+	match win.InjectMockImePreedit("nihao", 2, 5) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("InjectMockImePreedit failed: " + e.ToString())
+	}
+	match win.InjectMockImePreedit("abc", 4, 5) {
+		.Ok(_) => t.Fail("out-of-bounds IME preedit range must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.InvalidArgument.ToString())
+	}
+	match win.InjectMockImeCommit("你好") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match win.InjectMockFileDrop(["/tmp/a.txt", "/tmp/b.png"]) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match win.InjectMockFileDrop(["/tmp/bad\0path"]) {
+		.Ok(_) => t.Fail("file drop with NUL must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.InvalidArgument.ToString())
+	}
+	match win.InjectMockScaleFactorChanged(2.0) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match win.InjectMockScaleFactorChanged(0.0) {
+		.Ok(_) => t.Fail("zero scale factor must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.InvalidArgument.ToString())
+	}
+
+	let evs = match win.PollEvents() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("PollEvents failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(evs.Len(), 4, "expected 4 new-capability events")
+	match evs[0] {
+		.ImePreedit{ text; cursorStart; cursorEnd } => {
+			t.Equal(text, "nihao")
+			t.Equal(cursorStart, 2)
+			t.Equal(cursorEnd, 5)
+		}
+		_ => t.Fail("expected ImePreedit")
+	}
+	match evs[1] {
+		.ImeCommit{ text } => t.Equal(text, "你好")
+		_ => t.Fail("expected ImeCommit")
+	}
+	match evs[2] {
+		.FileDrop{ paths } => {
+			t.Equal(paths.Len(), 2)
+			t.Equal(paths[0], "/tmp/a.txt")
+			t.Equal(paths[1], "/tmp/b.png")
+		}
+		_ => t.Fail("expected FileDrop")
+	}
+	match evs[3] {
+		.ScaleFactorChanged{ scale } => t.Equal(scale, 2.0)
+		_ => t.Fail("expected ScaleFactorChanged")
+	}
+	t.Equal(win.ScaleFactor(), 2.0, "ScaleFactor updated from ScaleFactorChanged")
+
+	// 4. After Close, clipboard and IME operations return Closed.
+	win.Close()
+	match win.GetClipboardText() {
+		.Ok(_) => t.Fail("GetClipboardText after Close must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.Closed.ToString())
+	}
+	match win.SetClipboardText("x") {
+		.Ok(_) => t.Fail("SetClipboardText after Close must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.Closed.ToString())
+	}
+	match win.SetImeCursorRect(0 as I32, 0 as I32, 1 as I32, 1 as I32) {
+		.Ok(_) => t.Fail("SetImeCursorRect after Close must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), WindowErrorKind.Closed.ToString())
+	}
+}
+
+@Test
+fun TestNativeWaylandClientDynamicLoaderAndRace(t: ^testing.Test) {
+	// Candidate resolution always includes standard libwayland-client.so.0 paths.
+	let cands = ResolveWaylandLibraryCandidates("")
+	t.Assert(cands.Len() >= 2, "must include Wayland shared library defaults")
+
+	let wlPath = match os.LookupEnv("LIN_WAYLAND_LIB") {
+		.Some(p) => p
+		.None => return
+	}
+	if wlPath.Len() == 0 {
+		return
+	}
+
+	let api = match LoadWaylandClientApi(wlPath) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("LoadWaylandClientApi failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(api.ResolvedSymbolCount() >= 16, "expected >= 16 resolved Wayland client C ABI symbols")
+	let disp = match api.Connect("wayland-test-0") {
+		.Some(d) => d
+		.None => {
+			t.Fail("wl_display_connect returned null")
+			return
+		}
+	}
+	t.Equal(api.GetFd(disp), 7 as I32, "wl_display_get_fd")
+	t.Equal(api.Roundtrip(disp), 1 as I32, "wl_display_roundtrip #1")
+	t.Equal(api.Roundtrip(disp), 2 as I32, "wl_display_roundtrip #2")
+	t.Equal(api.DispatchPending(disp), 0 as I32, "wl_display_dispatch_pending")
+	t.Equal(api.Flush(disp), 0 as I32, "wl_display_flush")
+	t.Assert(api.ProxyGetVersion(disp) == 4u32, "wl_proxy_get_version")
+	api.Disconnect(disp)
+
+	// Concurrent clipboard + IME + scale-factor race check on MockWindow.
+	var win = match Window.OpenMock(WindowConfig.Default()) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+	let tasks: List[Task[I64]] = []
+	var wi: I64 = 0
+	for wi < 4 {
+		let copy = win
+		let idx = wi
+		tasks.Push(spawn {
+			var w = copy
+			var ok: I64 = 0
+			var j: I64 = 0
+			for j < 50 {
+				if idx % 2 == 0 {
+					match w.SetClipboardText("worker-" + idx.ToString()) {
+						.Ok(_) => ok += 1
+						.Err(_) => {}
+					}
+					match w.SetImeCursorRect(j as I32, idx as I32, 10 as I32, 20 as I32) {
+						.Ok(_) => ok += 1
+						.Err(_) => {}
+					}
+				} else {
+					match w.GetClipboardText() {
+						.Ok(_) => ok += 1
+						.Err(_) => {}
+					}
+					let _r = w.ImeCursorRect()
+					ok += 1
+				}
+				j += 1
+			}
+			ok
+		})
+		wi += 1
+	}
+	var sum: I64 = 0
+	for task in tasks {
+		sum += task.Join()
+	}
+	t.Equal(sum, 400, "concurrent clipboard+IME race operations")
+}

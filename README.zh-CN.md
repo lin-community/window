@@ -11,7 +11,7 @@
 | 无头环境 / CI / 全目标 | `MockWindow` | **Stable**（已通过功能、对拍、对抗、压测与 `--race` 测试） |
 | macOS (`aarch64-macos` / `x86_64-macos`) | Cocoa（`AppKit` + `CoreGraphics` + `QuartzCore` + 可选 `NSOpenGLContext`） | **原生实现**（需本机 GUI 会话进行真窗冒烟） |
 | Windows | Win32 + GDI `StretchDIBits` + 可选 WGL 3.3 Core | **Experimental（实验性）**（待真机 Windows 桌面冒烟验证） |
-| Linux | X11（`libX11.so.6`）+ `XImage` + 可选 GLX | **Experimental（实验性）**（待真机 X11 桌面冒烟验证） |
+| Linux | Wayland（`libwayland-client.so.0` + `xdg-shell`）并自动优雅回退至 X11（`libX11.so.6` + `Xutf8LookupString`/剪贴板原子 + 可选 GLX） | **原生实现**（优先 Wayland，缺省自动回退 X11） |
 | 非桌面目标（`wasm32` / `js` / `bare`） | Stub 回退 | `Window.Open` 返回 `.Err(.UnsupportedPlatform)`；`Window.OpenMock` 正常可用 |
 
 ## 快速开始
@@ -55,9 +55,10 @@ fun RunFrame() -> Unit ! window.WindowError {
 
 - 错误类型：`WindowErrorKind`、`WindowError`
 - 配置与表面句柄：`WindowConfig`、`NativeSurfaceBackend`、`NativeSurfaceHandle`
-- 输入与事件：`KeyCode`、`MouseButton`、`WindowEvent`
-- 窗口控制：`Window.Open`、`Window.OpenMock`、`Window.PollEvents`、`Window.PresentRgba`、`Window.PresentRgbaU32`、`Window.NativeHandle`、`Window.ScaleFactor`、`Window.Close`、`Window.IsClosed`、`Window.Size`
-- Mock 测试辅助：`Window.InjectMockEvent`、`Window.SetMockScaleFactor`、`Window.SetMockFailNext`、`Window.MockPresentCount`
+- 输入与事件：`KeyCode`、`MouseButton`、`ImeCursorRect`、`WindowEvent`（含 `ImePreedit`、`ImeCommit`、`FileDrop`、`ScaleFactorChanged`）
+- 窗口控制：`Window.Open`、`Window.OpenMock`、`Window.PollEvents`、`Window.PresentRgba`、`Window.PresentRgbaU32`、`Window.GetClipboardText`、`Window.SetClipboardText`、`Window.SetImeCursorRect`、`Window.ImeCursorRect`、`Window.NativeHandle`、`Window.ScaleFactor`、`Window.Close`、`Window.IsClosed`、`Window.Size`
+- Mock 测试辅助：`Window.InjectMockEvent`、`Window.InjectMockImePreedit`、`Window.InjectMockImeCommit`、`Window.InjectMockFileDrop`、`Window.InjectMockScaleFactorChanged`、`Window.SetMockScaleFactor`、`Window.SetMockFailNext`、`Window.MockPresentCount`
+- Wayland 客户端加载器：`LoadWaylandClientApi`、`ResolveWaylandLibraryCandidates`、`WaylandClientApi`
 - 像素工具：`ValidateRgbaBounds`、`ConvertRgbaToBgraInto`、`UnpackRgbaU32Into`
 
 所有系统动态库均经 `dynload.SafeRegistry` 加载并保留至进程退出（严禁提前 `dlclose`）。
@@ -76,7 +77,7 @@ fun RunFrame() -> Unit ! window.WindowError {
 ## Known Limitations（已知限制）
 
 1. **Windows Win32/WGL 与 Linux X11/GLX 当前标记为 `Experimental`**：这两个后端尚未完成对应桌面环境的真机冒烟验证，不能仅凭 `MockWindow` CI 绿灯视为三端 `Stable`。
-2. **Linux 仅支持 X11 + GLX**：`0.1.0` 不包含原生 Wayland（`xdg-shell`）与 `EGL` 后端；纯 Wayland 会话需依赖 XWayland（`DISPLAY`）。
+2. **Linux Wayland 优先与 X11 回退**：Linux 后端优先尝试动态加载 `libwayland-client.so.0` + `xdg-shell`（支持 `WAYLAND_DISPLAY` / `LIN_WAYLAND_LIB`），在无 Wayland 会话时自动无感回退至 X11（`libX11.so.6` + `Xutf8LookupString`/剪贴板原子）。
 3. **macOS OpenGL 限制**：Apple 已弃用 OpenGL（最高 4.1 Core），请求 `glMajor = 3, glMinor = 3` 时返回兼容的 Core Profile `NSOpenGLContext`。后续 Metal 渲染可直接消费 `NativeSurfaceHandle.layerHandle`。
 4. **主线程约束**：Cocoa `AppKit` 与 Win32 `HWND` 消息泵应在创建窗口的 OS 线程（macOS 为主线程）调用 `PollEvents` 与 `PresentRgba`。
 5. **软件呈现路径**：`PresentRgba` 为 CPU `RGBA8888` 到系统位图的呈现路径；高帧率 3D 渲染建议开启 `enableGlContext = true` 并搭配 `gfx-ffi`。

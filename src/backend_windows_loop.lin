@@ -6,6 +6,7 @@
 @file:When(BuildTarget.OS == .Windows)
 
 import core.ffi
+import std.ffi as sffi
 
 fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
 	let api = b.api
@@ -85,7 +86,66 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 			if dpi > 0.0 {
 				let s = dpi / 96.0
 				b.scale = s
-				mapped = .Some(WindowEvent.ScaleChanged{ scale: s })
+				mapped = .Some(WindowEvent.ScaleFactorChanged{ scale: s })
+			}
+		} else if m == WM_DROPFILES {
+			if let .Some(querySym) = api.dragQueryFileA {
+				if let .Some(finSym) = api.dragFinish {
+					let hDrop = wp as USize as *ffi.CVoid
+					let queryFn = querySym.AsFunc[(*ffi.CVoid, U32, ?*U8, U32) -> U32]()
+					let finFn = finSym.AsFunc[(*ffi.CVoid) -> Unit]()
+					let fileCount = unsafe { queryFn.Call(hDrop, 0xFFFFFFFFu32, .None, 0u32) }
+					let paths: List[String] = []
+					var fi: U32 = 0u32
+					for fi < fileCount && fi < 256u32 {
+						let pathBuf: Array[U8, 512] = Array.Zero()
+						let n = unsafe { queryFn.Call(hDrop, fi, .Some(pathBuf.AsPtr()), 511u32) }
+						if n > 0u32 && n < 512u32 {
+							paths.Push(String.FromBytes(pathBuf.AsSlice()[0..n as I64]))
+						}
+						fi += 1u32
+					}
+					unsafe {
+						finFn.Call(hDrop)
+					}
+					if paths.Len() > 0 {
+						mapped = .Some(WindowEvent.FileDrop{ paths: paths })
+					}
+				}
+			}
+		} else if m == WM_IME_COMPOSITION {
+			if let .Some(hw) = b.hwnd {
+				if let .Some(getCtxSym) = api.immGetContext {
+					if let .Some(getStrSym) = api.immGetCompositionStringA {
+						if let .Some(relSym) = api.immReleaseContext {
+							let getCtxFn = getCtxSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+							let getStrFn = getStrSym.AsFunc[(*ffi.CVoid, U32, ?*U8, U32) -> I32]()
+							let relFn = relSym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]()
+							if let .Some(himc) = unsafe { getCtxFn.Call(hw) } {
+								let isCommit = ((lp as U64) & (GCS_RESULTSTR as U64)) != 0u64
+								let flag = if isCommit { GCS_RESULTSTR } else { GCS_COMPSTR }
+								let need = unsafe { getStrFn.Call(himc, flag, .None, 0u32) }
+								if need > 0 as I32 && need <= 4096 as I32 {
+									var buf = List[U8].WithCapacity(need as I64)
+									EnsureByteListLen(var buf, need as I64)
+									var got: I32 = 0 as I32
+									fixed (buf) {
+										got = unsafe { getStrFn.Call(himc, flag, .Some(buf.AsPtr()), need as U32) }
+									}
+									if got > 0 as I32 && got <= need {
+										let txt = String.FromBytes(buf.AsSlice()[0..got as I64])
+										if isCommit {
+											mapped = .Some(WindowEvent.ImeCommit{ text: txt })
+										} else {
+											mapped = .Some(WindowEvent.ImePreedit{ text: txt; cursorStart: 0; cursorEnd: txt.Len() })
+										}
+									}
+								}
+								_ = unsafe { relFn.Call(hw, himc) }
+							}
+						}
+					}
+				}
 			}
 		}
 		if let .Some(ev) = mapped {
@@ -177,6 +237,162 @@ fun PlatformPresentRgba(
 
 fun PlatformScaleFactor(b: NativeBackend) -> F64 {
 	WinQueryScale(b.api, b.hwnd)
+}
+
+fun PlatformGetClipboardText(b: NativeBackend) -> String ! WindowError {
+	let openSym = match b.api.openClipboard {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "OpenClipboard unavailable"))
+	}
+	let closeSym = match b.api.closeClipboard {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "CloseClipboard unavailable"))
+	}
+	let getSym = match b.api.getClipboardData {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "GetClipboardData unavailable"))
+	}
+	let lockSym = match b.api.globalLock {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "GlobalLock unavailable"))
+	}
+	let unlockSym = match b.api.globalUnlock {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "GlobalUnlock unavailable"))
+	}
+	let openFn = openSym.AsFunc[(?*ffi.CVoid) -> I32]()
+	let closeFn = closeSym.AsFunc[() -> I32]()
+	let getFn = getSym.AsFunc[(U32) -> ?*ffi.CVoid]()
+	let lockFn = lockSym.AsFunc[(*ffi.CVoid) -> ?*U8]()
+	let unlockFn = unlockSym.AsFunc[(*ffi.CVoid) -> I32]()
+	if unsafe { openFn.Call(b.hwnd) } == 0 as I32 {
+		return .Ok("")
+	}
+	defer {
+		_ = unsafe { closeFn.Call() }
+	}
+	let hMem = match unsafe { getFn.Call(CF_TEXT) } {
+		.Some(h) => h
+		.None => return .Ok("")
+	}
+	let ptr = match unsafe { lockFn.Call(hMem) } {
+		.Some(p) => p
+		.None => return .Ok("")
+	}
+	let out = unsafe { sffi.StringFromC(ptr) }
+	_ = unsafe { unlockFn.Call(hMem) }
+	.Ok(out)
+}
+
+fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! WindowError {
+	let openSym = match b.api.openClipboard {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "OpenClipboard unavailable"))
+	}
+	let closeSym = match b.api.closeClipboard {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "CloseClipboard unavailable"))
+	}
+	let emptySym = match b.api.emptyClipboard {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "EmptyClipboard unavailable"))
+	}
+	let setSym = match b.api.setClipboardData {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "SetClipboardData unavailable"))
+	}
+	let allocSym = match b.api.globalAlloc {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "GlobalAlloc unavailable"))
+	}
+	let lockSym = match b.api.globalLock {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "GlobalLock unavailable"))
+	}
+	let unlockSym = match b.api.globalUnlock {
+		.Some(s) => s
+		.None => return .Err(WindowError.New(.SymbolNotFound, "GlobalUnlock unavailable"))
+	}
+	let openFn = openSym.AsFunc[(?*ffi.CVoid) -> I32]()
+	let closeFn = closeSym.AsFunc[() -> I32]()
+	let emptyFn = emptySym.AsFunc[() -> I32]()
+	let setFn = setSym.AsFunc[(U32, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let allocFn = allocSym.AsFunc[(U32, USize) -> ?*ffi.CVoid]()
+	let lockFn = lockSym.AsFunc[(*ffi.CVoid) -> ?*U8]()
+	let unlockFn = unlockSym.AsFunc[(*ffi.CVoid) -> I32]()
+	if unsafe { openFn.Call(b.hwnd) } == 0 as I32 {
+		return .Err(WindowError.New(.PresentFailed, "OpenClipboard failed"))
+	}
+	defer {
+		_ = unsafe { closeFn.Call() }
+	}
+	_ = unsafe { emptyFn.Call() }
+	let n = text.Len()
+	let hMem = match unsafe { allocFn.Call(GMEM_MOVEABLE, (n + 1) as USize) } {
+		.Some(h) => h
+		.None => return .Err(WindowError.New(.PresentFailed, "GlobalAlloc failed"))
+	}
+	let dst = match unsafe { lockFn.Call(hMem) } {
+		.Some(p) => p
+		.None => {
+			if let .Some(freeSym) = b.api.globalFree {
+				let freeFn = freeSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+				_ = unsafe { freeFn.Call(hMem) }
+			}
+			return .Err(WindowError.New(.PresentFailed, "GlobalLock failed"))
+		}
+	}
+	var i: I64 = 0
+	for i < n {
+		unsafe {
+			dst[i] = text.ByteAt(i)
+		}
+		i += 1
+	}
+	unsafe {
+		dst[n] = 0u8
+	}
+	_ = unsafe { unlockFn.Call(hMem) }
+	if unsafe { setFn.Call(CF_TEXT, hMem) } == .None {
+		if let .Some(freeSym) = b.api.globalFree {
+			let freeFn = freeSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+			_ = unsafe { freeFn.Call(hMem) }
+		}
+		return .Err(WindowError.New(.PresentFailed, "SetClipboardData failed"))
+	}
+	.Ok(.())
+}
+
+fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit ! WindowError {
+	b.imeRect = rect
+	let hw = match b.hwnd {
+		.Some(h) => h
+		.None => return .Ok(.())
+	}
+	if let .Some(getCtxSym) = b.api.immGetContext {
+		if let .Some(setCompSym) = b.api.immSetCompositionWindow {
+			if let .Some(relSym) = b.api.immReleaseContext {
+				let getCtxFn = getCtxSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+				let setCompFn = setCompSym.AsFunc[(*ffi.CVoid, *WinCompositionForm) -> I32]()
+				let relFn = relSym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]()
+				if let .Some(himc) = unsafe { getCtxFn.Call(hw) } {
+					var form = WinCompositionForm{
+						dwStyle: CFS_POINT | CFS_RECT
+						ptCurrentPos: WinPoint{ x: rect.x; y: rect.y + rect.height }
+						rcArea: WinRect{
+							left: rect.x
+							top: rect.y
+							right: rect.x + rect.width
+							bottom: rect.y + rect.height
+						}
+					}
+					_ = unsafe { setCompFn.Call(himc, &form) }
+					_ = unsafe { relFn.Call(hw, himc) }
+				}
+			}
+		}
+	}
+	.Ok(.())
 }
 
 fun PlatformCloseWindow(var b: NativeBackend) {

@@ -25,6 +25,8 @@ const X11_EV_MOTION_NOTIFY: I32 = 6 as I32
 const X11_EV_FOCUS_IN: I32 = 9 as I32
 const X11_EV_FOCUS_OUT: I32 = 10 as I32
 const X11_EV_CONFIGURE_NOTIFY: I32 = 22 as I32
+const X11_EV_SELECTION_REQUEST: I32 = 30 as I32
+const X11_EV_SELECTION_NOTIFY: I32 = 31 as I32
 const X11_EV_CLIENT_MESSAGE: I32 = 33 as I32
 
 // XEvent buffer size on 64-bit Linux (24 * sizeof(long) = 192 bytes)
@@ -57,13 +59,18 @@ struct X11Api {
 	xPutImage: dynload.DynSymbol
 	xFree: ?dynload.DynSymbol
 	xLookupKeysym: ?dynload.DynSymbol
+	xUtf8LookupString: ?dynload.DynSymbol
+	xSetSelectionOwner: ?dynload.DynSymbol
+	xConvertSelection: ?dynload.DynSymbol
+	xChangeProperty: ?dynload.DynSymbol
+	xGetWindowProperty: ?dynload.DynSymbol
 	glxChooseVisual: ?dynload.DynSymbol
 	glxCreateContext: ?dynload.DynSymbol
 	glxMakeCurrent: ?dynload.DynSymbol
 	glxDestroyContext: ?dynload.DynSymbol
 }
 
-struct NativeBackend {
+struct X11Backend {
 	api: X11Api
 	display: ?*ffi.CVoid
 	windowId: U64
@@ -72,9 +79,20 @@ struct NativeBackend {
 	visual: ?*ffi.CVoid
 	depth: I32
 	wmDeleteAtom: U64
+	clipboardAtom: U64
+	utf8Atom: U64
+	xdndDropAtom: U64
 	glxCtx: ?*ffi.CVoid
 	width: I32
 	height: I32
+	scale: F64
+	imeRect: ImeCursorRect
+	clipboardText: String
+}
+
+struct NativeBackend {
+	wayland: ?WaylandBackend
+	x11: ?X11Backend
 }
 
 struct PlatformOpenResult {
@@ -83,29 +101,13 @@ struct PlatformOpenResult {
 	scale: F64
 }
 
-let gX11RegLock: dynload.LoaderLock = dynload.LoaderLock.New()
-let gX11RegSlot: Channel[dynload.SafeRegistry[X11Api]] = Channel[dynload.SafeRegistry[X11Api]].New(1)
+let gX11ApiLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gX11ApiSlot: Channel[X11Api] = Channel[X11Api].New(1)
 
 fun X11OptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
 	match dynload.Sym(handle, name) {
 		.Ok(s) => .Some(s)
 		.Err(_) => .None
-	}
-}
-
-fun GetX11Registry() -> dynload.SafeRegistry[X11Api] {
-	gX11RegLock.With { =>
-		match gX11RegSlot.TryRecv() {
-			.Ok(reg) => {
-				_ = gX11RegSlot.TrySend(reg)
-				reg
-			}
-			_ => {
-				let reg = dynload.SafeRegistry[X11Api].New()
-				_ = gX11RegSlot.TrySend(reg)
-				reg
-			}
-		}
 	}
 }
 
@@ -149,6 +151,11 @@ fun ResolveX11Api(x11: dynload.DynHandle, path: String) -> X11Api ! dynload.DynE
 		xPutImage: try dynload.Sym(x11, "XPutImage")
 		xFree: X11OptSym(x11, "XFree")
 		xLookupKeysym: X11OptSym(x11, "XLookupKeysym")
+		xUtf8LookupString: X11OptSym(x11, "Xutf8LookupString")
+		xSetSelectionOwner: X11OptSym(x11, "XSetSelectionOwner")
+		xConvertSelection: X11OptSym(x11, "XConvertSelection")
+		xChangeProperty: X11OptSym(x11, "XChangeProperty")
+		xGetWindowProperty: X11OptSym(x11, "XGetWindowProperty")
 		glxChooseVisual: glxChoose
 		glxCreateContext: glxCreate
 		glxMakeCurrent: glxMakeCur
@@ -157,14 +164,45 @@ fun ResolveX11Api(x11: dynload.DynHandle, path: String) -> X11Api ! dynload.DynE
 }
 
 fun LoadX11Api() -> X11Api ! WindowError {
-	let reg = GetX11Registry()
-	if let .Some(api) = reg.Current() {
-		return .Ok(api)
+	gX11ApiLock.Acquire()
+	defer {
+		gX11ApiLock.Release()
+	}
+	match gX11ApiSlot.TryRecv() {
+		.Ok(api) => {
+			_ = gX11ApiSlot.TrySend(api)
+			return .Ok(api)
+		}
+		_ => {}
 	}
 	let cands: List[String] = ["libX11.so.6", "libX11.so"]
-	match reg.LoadCandidates(cands, ResolveX11Api) {
-		.Ok(api) => .Ok(api)
-		.Err(e) => .Err(MapDynError(e))
+	var firstErr: ?dynload.DynError = .None
+	var i: I64 = 0
+	for i < cands.Len() {
+		match dynload.Open(cands[i]) {
+			.Ok(h) => match ResolveX11Api(h, cands[i]) {
+				.Ok(api) => {
+					_ = gX11ApiSlot.TrySend(api)
+					return .Ok(api)
+				}
+				.Err(e) => {
+					dynload.Close(h)
+					if firstErr == .None {
+						firstErr = .Some(e)
+					}
+				}
+			}
+			.Err(e) => {
+				if firstErr == .None {
+					firstErr = .Some(e)
+				}
+			}
+		}
+		i += 1
+	}
+	match firstErr {
+		.Some(e) => .Err(MapDynError(e))
+		.None => .Err(WindowError.New(.LibraryNotFound, "unable to open libX11.so.6"))
 	}
 }
 
@@ -236,6 +274,15 @@ fun MapX11Keysym(sym: U64) -> KeyCode {
 }
 
 fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
+	// Prefer native Wayland when WAYLAND_DISPLAY + libwayland-client.so.0 are available;
+	// fall back cleanly to X11 otherwise.
+	if let .Some(wl) = TryOpenWaylandWindow(cfg) {
+		return .Ok(PlatformOpenResult{
+			backend: NativeBackend{ wayland: .Some(wl.backend); x11: .None }
+			handle: wl.handle
+			scale: wl.scale
+		})
+	}
 	let api = try LoadX11Api()
 	let openDisp = api.xOpenDisplay.AsFunc[(?*U8) -> ?*ffi.CVoid]()
 	// SAFETY: Passing NULL opens the display specified by `$DISPLAY` (or returns NULL when headless).
@@ -279,6 +326,21 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	// SAFETY: Registers standard X11 event mask on live window.
 	_ = unsafe { selectInput.Call(display, winId, mask) }
 	let wmDelete = WithCStringI64("WM_DELETE_WINDOW") { cname =>
+		unsafe {
+			internAtom.Call(display, cname, 0 as I32) as I64
+		}
+	} as U64
+	let clipboardAtom = WithCStringI64("CLIPBOARD") { cname =>
+		unsafe {
+			internAtom.Call(display, cname, 0 as I32) as I64
+		}
+	} as U64
+	let utf8Atom = WithCStringI64("UTF8_STRING") { cname =>
+		unsafe {
+			internAtom.Call(display, cname, 0 as I32) as I64
+		}
+	} as U64
+	let xdndDropAtom = WithCStringI64("XdndDrop") { cname =>
 		unsafe {
 			internAtom.Call(display, cname, 0 as I32) as I64
 		}
@@ -361,24 +423,33 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	}
 	.Ok(PlatformOpenResult{
 		backend: NativeBackend{
-			api: api
-			display: .Some(display)
-			windowId: winId
-			screen: screen
-			gc: gc
-			visual: visual
-			depth: depth
-			wmDeleteAtom: wmDelete
-			glxCtx: glxCtx
-			width: cfg.width
-			height: cfg.height
+			wayland: .None
+			x11: .Some(X11Backend{
+				api: api
+				display: .Some(display)
+				windowId: winId
+				screen: screen
+				gc: gc
+				visual: visual
+				depth: depth
+				wmDeleteAtom: wmDelete
+				clipboardAtom: clipboardAtom
+				utf8Atom: utf8Atom
+				xdndDropAtom: xdndDropAtom
+				glxCtx: glxCtx
+				width: cfg.width
+				height: cfg.height
+				scale: 1.0
+				imeRect: ImeCursorRect{}
+				clipboardText: ""
+			})
 		}
 		handle: handle
 		scale: 1.0
 	})
 }
 
-fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
+fun X11PollEvents(var b: X11Backend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
 	let display = match b.display {
 		.Some(d) => d
 		.None => return .Ok(.())
@@ -460,8 +531,8 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 	.Ok(.())
 }
 
-fun PlatformPresentRgba(
-	var b: NativeBackend,
+fun X11PresentRgba(
+	var b: X11Backend,
 	pixels: Slice[U8],
 	width: I32,
 	height: I32,
@@ -531,12 +602,7 @@ fun PlatformPresentRgba(
 	.Ok(.())
 }
 
-fun PlatformScaleFactor(b: NativeBackend) -> F64 {
-	_ = b
-	1.0
-}
-
-fun PlatformCloseWindow(var b: NativeBackend) {
+fun X11CloseWindow(var b: X11Backend) {
 	let display = match b.display {
 		.Some(d) => d
 		.None => return
@@ -561,4 +627,119 @@ fun PlatformCloseWindow(var b: NativeBackend) {
 	// SAFETY: Closes X11 display connection once.
 	_ = unsafe { closeDisp.Call(display) }
 	b.display = .None
+}
+
+fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
+	if let .Some(wl0) = b.wayland {
+		var wl = wl0
+		let r = WaylandPollEvents(var wl, maxEvents, var out)
+		b.wayland = .Some(wl)
+		return r
+	}
+	if let .Some(x0) = b.x11 {
+		var x = x0
+		let r = X11PollEvents(var x, maxEvents, var out)
+		b.x11 = .Some(x)
+		return r
+	}
+	.Ok(.())
+}
+
+fun PlatformPresentRgba(
+	var b: NativeBackend,
+	pixels: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	var scratch: List[U8],
+) -> Unit ! WindowError {
+	if let .Some(wl0) = b.wayland {
+		var wl = wl0
+		let r = WaylandPresentRgba(var wl, pixels, width, height, strideBytes, var scratch)
+		b.wayland = .Some(wl)
+		return r
+	}
+	if let .Some(x0) = b.x11 {
+		var x = x0
+		let r = X11PresentRgba(var x, pixels, width, height, strideBytes, var scratch)
+		b.x11 = .Some(x)
+		return r
+	}
+	.Err(WindowError.New(.PresentFailed, "Linux native window backend is closed"))
+}
+
+fun PlatformScaleFactor(b: NativeBackend) -> F64 {
+	if let .Some(wl) = b.wayland {
+		return WaylandScaleFactor(wl)
+	}
+	if let .Some(x) = b.x11 {
+		return x.scale
+	}
+	1.0
+}
+
+fun PlatformGetClipboardText(b: NativeBackend) -> String ! WindowError {
+	if let .Some(wl) = b.wayland {
+		return WaylandGetClipboardText(wl)
+	}
+	if let .Some(x) = b.x11 {
+		return .Ok(x.clipboardText)
+	}
+	.Ok("")
+}
+
+fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! WindowError {
+	if let .Some(wl0) = b.wayland {
+		var wl = wl0
+		let r = WaylandSetClipboardText(var wl, text)
+		b.wayland = .Some(wl)
+		return r
+	}
+	if let .Some(x0) = b.x11 {
+		var x = x0
+		x.clipboardText = text
+		if let .Some(disp) = x.display {
+			if let .Some(setOwnerSym) = x.api.xSetSelectionOwner {
+				if x.clipboardAtom != 0u64 {
+					let setOwnerFn = setOwnerSym.AsFunc[(*ffi.CVoid, U64, U64, U64) -> I32]()
+					// SAFETY: Claims X11 CLIPBOARD selection ownership for live window.
+					_ = unsafe { setOwnerFn.Call(disp, x.clipboardAtom, x.windowId, 0u64) }
+				}
+			}
+			let flushFn = x.api.xFlush.AsFunc[(*ffi.CVoid) -> I32]()
+			_ = unsafe { flushFn.Call(disp) }
+		}
+		b.x11 = .Some(x)
+		return .Ok(.())
+	}
+	.Ok(.())
+}
+
+fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit ! WindowError {
+	if let .Some(wl0) = b.wayland {
+		var wl = wl0
+		let r = WaylandSetImeCursorRect(var wl, rect)
+		b.wayland = .Some(wl)
+		return r
+	}
+	if let .Some(x0) = b.x11 {
+		var x = x0
+		x.imeRect = rect
+		b.x11 = .Some(x)
+		return .Ok(.())
+	}
+	.Ok(.())
+}
+
+fun PlatformCloseWindow(var b: NativeBackend) {
+	if let .Some(wl0) = b.wayland {
+		var wl = wl0
+		WaylandCloseWindow(var wl)
+		b.wayland = .None
+	}
+	if let .Some(x0) = b.x11 {
+		var x = x0
+		X11CloseWindow(var x)
+		b.x11 = .None
+	}
 }

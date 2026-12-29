@@ -9,6 +9,7 @@ struct WindowState {
 	width: I32
 	height: I32
 	scale: F64
+	imeRect: ImeCursorRect
 	maxEventsPerPoll: I64
 	maxPixelsBytes: I64
 	handle: NativeSurfaceHandle
@@ -36,6 +37,7 @@ def Window {
 			width: cfg.width
 			height: cfg.height
 			scale: opened.scale
+			imeRect: ImeCursorRect{}
 			maxEventsPerPoll: cfg.maxEventsPerPoll
 			maxPixelsBytes: cfg.maxPixelsBytes
 			handle: opened.handle
@@ -64,6 +66,7 @@ def Window {
 			width: cfg.width
 			height: cfg.height
 			scale: 1.0
+			imeRect: ImeCursorRect{}
 			maxEventsPerPoll: cfg.maxEventsPerPoll
 			maxPixelsBytes: cfg.maxPixelsBytes
 			handle: mockHandle
@@ -114,6 +117,11 @@ def Window {
 					}
 				}
 				.ScaleChanged{ scale } => {
+					if IsFinitePositiveScale(scale) {
+						st.scale = scale
+					}
+				}
+				.ScaleFactorChanged{ scale } => {
 					if IsFinitePositiveScale(scale) {
 						st.scale = scale
 					}
@@ -196,6 +204,109 @@ def Window {
 		st.handle
 	}
 
+	/// Reads UTF-8 plain text from the OS or mock clipboard.
+	pub fun GetClipboardText(self) -> String ! WindowError {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		if st.isMock {
+			let m = match st.mock {
+				.Some(ptr) => ptr
+				.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+			}
+			return MockGetClipboardText(m)
+		}
+		let nb = match st.native {
+			.Some(b) => b
+			.None => return .Err(WindowError.New(.Closed, "native window backend missing"))
+		}
+		PlatformGetClipboardText(nb)
+	}
+
+	/// Writes UTF-8 plain text to the OS or mock clipboard (rejects interior NUL bytes and > 16 MiB).
+	pub fun SetClipboardText(var self, text: String) -> Unit ! WindowError {
+		if text.Len() > MAX_CLIPBOARD_BYTES {
+			return .Err(WindowError.New(.InvalidArgument, "clipboard text exceeds 16 MiB limit"))
+		}
+		if HasNulByte(text) {
+			return .Err(WindowError.New(.InvalidArgument, "clipboard text must not contain NUL byte"))
+		}
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		if st.isMock {
+			let m = match st.mock {
+				.Some(ptr) => ptr
+				.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+			}
+			return MockSetClipboardText(m, text)
+		}
+		var nb = match st.native {
+			.Some(b) => b
+			.None => return .Err(WindowError.New(.Closed, "native window backend missing"))
+		}
+		let res = PlatformSetClipboardText(var nb, text)
+		st.native = .Some(nb)
+		res
+	}
+
+	/// Configures the IME composition candidate cursor rectangle in logical window coordinates.
+	pub fun SetImeCursorRect(var self, x: I32, y: I32, width: I32, height: I32) -> Unit ! WindowError {
+		if width < 0 as I32 || height < 0 as I32 {
+			return .Err(WindowError.New(.InvalidArgument, "IME cursor rect width and height must be non-negative"))
+		}
+		let rect = ImeCursorRect.New(x, y, width, height)
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return .Err(WindowError.New(.Closed, "window is closed"))
+		}
+		if st.isMock {
+			let m = match st.mock {
+				.Some(ptr) => ptr
+				.None => return .Err(WindowError.New(.Closed, "mock window state missing"))
+			}
+			try MockSetImeCursorRect(m, rect)
+			st.imeRect = rect
+			return .Ok(.())
+		}
+		var nb = match st.native {
+			.Some(b) => b
+			.None => return .Err(WindowError.New(.Closed, "native window backend missing"))
+		}
+		let res = PlatformSetImeCursorRect(var nb, rect)
+		st.native = .Some(nb)
+		try res
+		st.imeRect = rect
+		.Ok(.())
+	}
+
+	/// Returns the last configured IME cursor rectangle (`0, 0, 0, 0` by default or after `Close`).
+	pub fun ImeCursorRect(self) -> ImeCursorRect {
+		let st = self.state
+		st.lock.Acquire()
+		defer {
+			st.lock.Release()
+		}
+		if st.closed {
+			return ImeCursorRect{}
+		}
+		st.imeRect
+	}
+
 	/// Returns the backing DPI scale factor (`>= 1.0`; returns `1.0` after `Close` or on mock default).
 	pub fun ScaleFactor(self) -> F64 {
 		let st = self.state
@@ -228,6 +339,7 @@ def Window {
 			st.closed = true
 			st.handle = NativeSurfaceHandle.Empty()
 			st.scale = 1.0
+			st.imeRect = ImeCursorRect{}
 			nativeToClose = st.native
 			st.native = .None
 			mockToClear = st.mock
@@ -284,6 +396,39 @@ def Window {
 		}
 		MockInjectEvent(m, ev)
 		.Ok(.())
+	}
+
+	/// Injects a synthetic `ImePreedit` event into a mock window.
+	pub fun InjectMockImePreedit(var self, text: String, cursorStart: I64, cursorEnd: I64) -> Unit ! WindowError {
+		if cursorStart < 0 || cursorEnd < cursorStart || cursorEnd > text.Len() {
+			return .Err(WindowError.New(.InvalidArgument, "IME preedit cursor range out of bounds"))
+		}
+		self.InjectMockEvent(WindowEvent.ImePreedit{ text: text; cursorStart: cursorStart; cursorEnd: cursorEnd })
+	}
+
+	/// Injects a synthetic `ImeCommit` event into a mock window.
+	pub fun InjectMockImeCommit(var self, text: String) -> Unit ! WindowError {
+		self.InjectMockEvent(WindowEvent.ImeCommit{ text: text })
+	}
+
+	/// Injects a synthetic `FileDrop` event into a mock window.
+	pub fun InjectMockFileDrop(var self, paths: List[String]) -> Unit ! WindowError {
+		let copy: List[String] = List[String].WithCapacity(paths.Len())
+		for p in paths {
+			if HasNulByte(p) {
+				return .Err(WindowError.New(.InvalidArgument, "dropped file path must not contain NUL byte"))
+			}
+			copy.Push(p)
+		}
+		self.InjectMockEvent(WindowEvent.FileDrop{ paths: copy })
+	}
+
+	/// Injects a synthetic `ScaleFactorChanged` event into a mock window.
+	pub fun InjectMockScaleFactorChanged(var self, scale: F64) -> Unit ! WindowError {
+		if !IsFinitePositiveScale(scale) {
+			return .Err(WindowError.New(.InvalidArgument, "scale factor must be finite and in (0, 16]"))
+		}
+		self.InjectMockEvent(WindowEvent.ScaleFactorChanged{ scale: scale })
 	}
 
 	/// Sets the mock window scale factor (returns `.InvalidArgument` on native windows).

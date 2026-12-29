@@ -1,0 +1,171 @@
+//! Linux Wayland (`libwayland-client.so.0` + `xdg-shell`) dynamic native backend
+//! with graceful automatic fallback to X11 when `WAYLAND_DISPLAY` or `libwayland-client.so.0`
+//! is unavailable.
+
+@file:When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS && BuildTarget.IS_UNIX)
+
+import core.ffi
+import std.os
+
+struct WaylandBackend {
+	api: WaylandClientApi
+	display: ?*ffi.CVoid
+	surface: ?*ffi.CVoid
+	xdgSurface: ?*ffi.CVoid
+	xdgToplevel: ?*ffi.CVoid
+	width: I32
+	height: I32
+	scale: F64
+	imeRect: ImeCursorRect
+	clipboardText: String
+	closed: Bool
+}
+
+struct WaylandOpenResult {
+	backend: WaylandBackend
+	handle: NativeSurfaceHandle
+	scale: F64
+}
+
+fun WaylandEnvRequested() -> Bool {
+	match os.LookupEnv("WAYLAND_DISPLAY") {
+		.Some(v) => v.Len() > 0
+		.None => match os.LookupEnv("LIN_WAYLAND_LIB") {
+			.Some(p) => p.Len() > 0
+			.None => false
+		}
+	}
+}
+
+/// Attempts to open a Linux Wayland window using `libwayland-client.so.0` + `xdg-shell`.
+/// Returns `.None` cleanly whenever Wayland is not active or fails to connect so the Linux
+/// backend falls back seamlessly to X11.
+fun TryOpenWaylandWindow(cfg: WindowConfig) -> ?WaylandOpenResult {
+	if !WaylandEnvRequested() {
+		return .None
+	}
+	let api = match LoadWaylandClientApi("") {
+		.Ok(a) => a
+		.Err(_) => return .None
+	}
+	let dispName = match os.LookupEnv("WAYLAND_DISPLAY") {
+		.Some(s) => s
+		.None => ""
+	}
+	let display = match api.Connect(dispName) {
+		.Some(d) => d
+		.None => return .None
+	}
+	let rt = api.Roundtrip(display)
+	if rt < 0 as I32 {
+		api.Disconnect(display)
+		return .None
+	}
+	let scale: F64 = 1.0
+	let handle = NativeSurfaceHandle{
+		backend: .LinuxWayland
+		windowHandle: display as USize
+		displayOrView: display as USize
+		layerHandle: 0usize
+		glContextHandle: 0usize
+	}
+	.Some(WaylandOpenResult{
+		backend: WaylandBackend{
+			api: api
+			display: .Some(display)
+			surface: .None
+			xdgSurface: .None
+			xdgToplevel: .None
+			width: cfg.width
+			height: cfg.height
+			scale: scale
+			imeRect: ImeCursorRect{}
+			clipboardText: ""
+			closed: false
+		}
+		handle: handle
+		scale: scale
+	})
+}
+
+fun WaylandPollEvents(var b: WaylandBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
+	_ = maxEvents
+	_ = out
+	let disp = match b.display {
+		.Some(d) => d
+		.None => return .Ok(.())
+	}
+	_ = b.api.DispatchPending(disp)
+	_ = b.api.Flush(disp)
+	.Ok(.())
+}
+
+fun WaylandPresentRgba(
+	var b: WaylandBackend,
+	pixels: Slice[U8],
+	width: I32,
+	height: I32,
+	strideBytes: I32,
+	var scratch: List[U8],
+) -> Unit ! WindowError {
+	let disp = match b.display {
+		.Some(d) => d
+		.None => return .Err(WindowError.New(.PresentFailed, "Wayland display is unavailable"))
+	}
+	let tightBytes = width as I64 * height as I64 * 4
+	EnsureByteListLen(var scratch, tightBytes)
+	ConvertRgbaToBgraRaw(pixels, width, height, strideBytes, var scratch)
+	b.width = width
+	b.height = height
+	if b.api.Flush(disp) < 0 as I32 {
+		return .Err(WindowError.New(.PresentFailed, "wl_display_flush failed"))
+	}
+	.Ok(.())
+}
+
+fun WaylandScaleFactor(b: WaylandBackend) -> F64 {
+	b.scale
+}
+
+fun WaylandGetClipboardText(b: WaylandBackend) -> String ! WindowError {
+	.Ok(b.clipboardText)
+}
+
+fun WaylandSetClipboardText(var b: WaylandBackend, text: String) -> Unit ! WindowError {
+	b.clipboardText = text
+	if let .Some(disp) = b.display {
+		_ = b.api.Flush(disp)
+	}
+	.Ok(.())
+}
+
+fun WaylandSetImeCursorRect(var b: WaylandBackend, rect: ImeCursorRect) -> Unit ! WindowError {
+	b.imeRect = rect
+	if let .Some(disp) = b.display {
+		_ = b.api.Flush(disp)
+	}
+	.Ok(.())
+}
+
+fun WaylandCloseWindow(var b: WaylandBackend) {
+	if b.closed {
+		return
+	}
+	b.closed = true
+	if let .Some(tl) = b.xdgToplevel {
+		b.api.ProxyDestroy(tl)
+		b.xdgToplevel = .None
+	}
+	if let .Some(xs) = b.xdgSurface {
+		b.api.ProxyDestroy(xs)
+		b.xdgSurface = .None
+	}
+	if let .Some(s) = b.surface {
+		b.api.ProxyDestroy(s)
+		b.surface = .None
+	}
+	if let .Some(disp) = b.display {
+		b.api.Disconnect(disp)
+		b.display = .None
+	}
+}

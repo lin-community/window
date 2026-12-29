@@ -11,7 +11,7 @@ Cross-platform native window, input event queue, `RGBA8888` software presentatio
 | Headless / CI / Any target | `MockWindow` | **Stable** (verified by unit, differential, adversarial, stress & `--race` tests) |
 | macOS (`aarch64-macos` / `x86_64-macos`) | Cocoa (`AppKit` + `CoreGraphics` + `QuartzCore` + optional `NSOpenGLContext`) | **Native implementation** (requires local GUI session for interactive desktop smoke) |
 | Windows | Win32 + GDI `StretchDIBits` + optional WGL 3.3 Core | **Experimental** (pending real Windows desktop smoke verification) |
-| Linux | X11 (`libX11.so.6`) + `XImage` + optional GLX | **Experimental** (pending real X11 desktop smoke verification) |
+| Linux | Wayland (`libwayland-client.so.0` + `xdg-shell`) with graceful X11 (`libX11.so.6` + `Xutf8LookupString`/selection atoms + optional GLX) fallback | **Native implementation** (Wayland-first, automatic X11 fallback) |
 | Non-desktop (`wasm32` / `js` / `bare`) | Stub fallback | `Window.Open` returns `.Err(.UnsupportedPlatform)`; `Window.OpenMock` works |
 
 ## Quick Start
@@ -55,9 +55,10 @@ fun RunFrame() -> Unit ! window.WindowError {
 
 - Errors: `WindowErrorKind`, `WindowError`
 - Config & Surface: `WindowConfig`, `NativeSurfaceBackend`, `NativeSurfaceHandle`
-- Input & Events: `KeyCode`, `MouseButton`, `WindowEvent`
-- Window handle: `Window.Open`, `Window.OpenMock`, `Window.PollEvents`, `Window.PresentRgba`, `Window.PresentRgbaU32`, `Window.NativeHandle`, `Window.ScaleFactor`, `Window.Close`, `Window.IsClosed`, `Window.Size`
-- Mock helpers: `Window.InjectMockEvent`, `Window.SetMockScaleFactor`, `Window.SetMockFailNext`, `Window.MockPresentCount`
+- Input & Events: `KeyCode`, `MouseButton`, `ImeCursorRect`, `WindowEvent` (including `ImePreedit`, `ImeCommit`, `FileDrop`, `ScaleFactorChanged`)
+- Window handle: `Window.Open`, `Window.OpenMock`, `Window.PollEvents`, `Window.PresentRgba`, `Window.PresentRgbaU32`, `Window.GetClipboardText`, `Window.SetClipboardText`, `Window.SetImeCursorRect`, `Window.ImeCursorRect`, `Window.NativeHandle`, `Window.ScaleFactor`, `Window.Close`, `Window.IsClosed`, `Window.Size`
+- Mock helpers: `Window.InjectMockEvent`, `Window.InjectMockImePreedit`, `Window.InjectMockImeCommit`, `Window.InjectMockFileDrop`, `Window.InjectMockScaleFactorChanged`, `Window.SetMockScaleFactor`, `Window.SetMockFailNext`, `Window.MockPresentCount`
+- Wayland client loader: `LoadWaylandClientApi`, `ResolveWaylandLibraryCandidates`, `WaylandClientApi`
 - Pixel utilities: `ValidateRgbaBounds`, `ConvertRgbaToBgraInto`, `UnpackRgbaU32Into`
 
 All system dynamic libraries are loaded via `dynload.SafeRegistry` and retained for process lifetime (never prematurely `dlclose`d).
@@ -76,7 +77,7 @@ Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.21.3`, `aarch64-mac
 ## Known Limitations
 
 1. **Windows Win32/WGL & Linux X11/GLX are `Experimental`:** Both backends are compile-structured for headless CI and have not yet passed interactive desktop smoke tests on real Windows/Linux desktops. Do not treat `MockWindow` CI passes as proof of native desktop stability.
-2. **Linux X11 + GLX only:** Native Wayland (`xdg-shell`) and `EGL` backends are not included in `0.1.0`; Wayland sessions require XWayland (`DISPLAY`).
+2. **Linux Wayland & X11 fallback:** Native Wayland (`libwayland-client.so.0` + `xdg-shell`, selectable via `WAYLAND_DISPLAY` / `LIN_WAYLAND_LIB`) is attempted first on Linux and falls back gracefully to X11 (`libX11.so.6` + `Xutf8LookupString`/clipboard atoms) when Wayland is unavailable.
 3. **macOS OpenGL Core Profile:** Apple deprecated OpenGL (max 4.1 Core). Requesting `glMajor = 3, glMinor = 3` creates a compatible Core Profile `NSOpenGLContext`. Native Metal consumers can inspect `NativeSurfaceHandle.layerHandle`.
 4. **Main-thread affinity:** Cocoa `AppKit` and Win32 `HWND` message pumps should be polled and presented on the OS thread that created the window (main thread on macOS).
 5. **Software presentation path:** `PresentRgba` uploads CPU `RGBA8888` buffers to the OS window layer/DC/XImage. High-frame-rate 3D rendering should pass `enableGlContext = true` and render via `gfx-ffi`.

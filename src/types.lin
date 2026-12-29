@@ -7,6 +7,7 @@ import std.ffi as sffi
 
 const MAX_WINDOW_DIM: I32 = 16384 as I32
 const MAX_TITLE_BYTES: I64 = 1024
+const MAX_CLIPBOARD_BYTES: I64 = 16_777_216
 const MIN_EVENTS_PER_POLL: I64 = 1
 const MAX_EVENTS_PER_POLL: I64 = 65536
 const DEFAULT_MAX_EVENTS_PER_POLL: I64 = 1024
@@ -170,6 +171,9 @@ pub enum WindowEvent {
 	ScaleChanged {
 		scale: F64
 	}
+	ScaleFactorChanged {
+		scale: F64
+	}
 	Focused {
 		focused: Bool
 	}
@@ -182,6 +186,17 @@ pub enum WindowEvent {
 	}
 	TextInput {
 		codepoint: U32
+	}
+	ImePreedit {
+		text: String
+		cursorStart: I64
+		cursorEnd: I64
+	}
+	ImeCommit {
+		text: String
+	}
+	FileDrop {
+		paths: List[String]
 	}
 	MouseMove {
 		x: F64
@@ -206,12 +221,33 @@ pub enum WindowEvent {
 	}
 }
 
+/// IME candidate / caret rectangle in logical window coordinates.
+pub struct ImeCursorRect {
+	pub x: I32 = 0 as I32
+	pub y: I32 = 0 as I32
+	pub width: I32 = 0 as I32
+	pub height: I32 = 0 as I32
+}
+
+def ImeCursorRect {
+	/// Constructs an `ImeCursorRect` with logical `(x, y, width, height)`.
+	pub fun New(x: I32, y: I32, width: I32, height: I32) -> ImeCursorRect {
+		ImeCursorRect{
+			x: x
+			y: y
+			width: width
+			height: height
+		}
+	}
+}
+
 /// Identifies the native backend owning a `NativeSurfaceHandle`.
 pub enum NativeSurfaceBackend {
 	Mock
 	MacOSCocoa
 	WindowsWin32
 	LinuxX11
+	LinuxWayland
 	Unsupported
 }
 

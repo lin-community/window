@@ -64,6 +64,7 @@ struct NativeBackend {
 	lastWidth: I32
 	lastHeight: I32
 	lastScale: F64
+	imeRect: ImeCursorRect
 	wasVisible: Bool
 	emittedClose: Bool
 }
@@ -74,26 +75,10 @@ struct PlatformOpenResult {
 	scale: F64
 }
 
-let gMacRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
-let gMacRegSlot: Channel[dynload.SafeRegistry[MacWindowApi]] = Channel[dynload.SafeRegistry[MacWindowApi]].New(1)
+let gMacApiLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gMacApiSlot: Channel[MacWindowApi] = Channel[MacWindowApi].New(1)
 let gMacAppReadyLock: dynload.LoaderLock = dynload.LoaderLock.New()
 let gMacAppReadySlot: Channel[Bool] = Channel[Bool].New(1)
-
-fun GetMacRegistry() -> dynload.SafeRegistry[MacWindowApi] {
-	gMacRegLock.With { =>
-		match gMacRegSlot.TryRecv() {
-			.Ok(reg) => {
-				_ = gMacRegSlot.TrySend(reg)
-				reg
-			}
-			_ => {
-				let reg = dynload.SafeRegistry[MacWindowApi].New()
-				_ = gMacRegSlot.TrySend(reg)
-				reg
-			}
-		}
-	}
-}
 
 fun MacMarkAppLaunched() -> Bool {
 	gMacAppReadyLock.With { =>
@@ -151,14 +136,30 @@ fun ResolveMacWindowApi(handle: dynload.DynHandle, path: String) -> MacWindowApi
 }
 
 fun LoadMacWindowApi() -> MacWindowApi ! WindowError {
-	let reg = GetMacRegistry()
-	if let .Some(api) = reg.Current() {
-		return .Ok(api)
+	gMacApiLock.Acquire()
+	defer {
+		gMacApiLock.Release()
 	}
-	let cands: List[String] = ["/usr/lib/libobjc.A.dylib"]
-	match reg.LoadCandidates(cands, ResolveMacWindowApi) {
-		.Ok(api) => .Ok(api)
-		.Err(e) => .Err(MapDynError(e))
+	match gMacApiSlot.TryRecv() {
+		.Ok(api) => {
+			_ = gMacApiSlot.TrySend(api)
+			return .Ok(api)
+		}
+		_ => {}
+	}
+	let handle = match dynload.Open("/usr/lib/libobjc.A.dylib") {
+		.Ok(h) => h
+		.Err(e) => return .Err(MapDynError(e))
+	}
+	match ResolveMacWindowApi(handle, "/usr/lib/libobjc.A.dylib") {
+		.Ok(api) => {
+			_ = gMacApiSlot.TrySend(api)
+			.Ok(api)
+		}
+		.Err(e) => {
+			dynload.Close(handle)
+			.Err(MapDynError(e))
+		}
 	}
 }
 
@@ -516,6 +517,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			lastWidth: cfg.width
 			lastHeight: cfg.height
 			lastScale: scale
+			imeRect: ImeCursorRect{}
 			wasVisible: cfg.visible
 			emittedClose: false
 		}

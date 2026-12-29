@@ -45,6 +45,23 @@ fun PlatformScaleFactor(b: NativeBackend) -> F64 {
 	1.0
 }
 
+fun PlatformGetClipboardText(b: NativeBackend) -> String ! WindowError {
+	_ = b
+	.Err(WindowError.New(.UnsupportedPlatform, "native clipboard is unsupported on this target"))
+}
+
+fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! WindowError {
+	_ = b
+	_ = text
+	.Err(WindowError.New(.UnsupportedPlatform, "native clipboard is unsupported on this target"))
+}
+
+fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit ! WindowError {
+	_ = b
+	_ = rect
+	.Err(WindowError.New(.UnsupportedPlatform, "native IME is unsupported on this target"))
+}
+
 fun PlatformCloseWindow(var b: NativeBackend) {
 	_ = b
 }

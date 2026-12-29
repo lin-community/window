@@ -4,10 +4,14 @@ struct MockWindowState {
 	events: List[WindowEvent]
 	failPoll: ?WindowErrorKind
 	failPresent: ?WindowErrorKind
+	failClipboard: ?WindowErrorKind
+	failIme: ?WindowErrorKind
 	presentCount: I64
 	lastWidth: I32
 	lastHeight: I32
 	lastFrame: List[U8]
+	clipboardText: String
+	imeRect: ImeCursorRect
 }
 
 fun NewMockState() -> ^MockWindowState {
@@ -15,10 +19,14 @@ fun NewMockState() -> ^MockWindowState {
 		events: List[WindowEvent].New()
 		failPoll: .None
 		failPresent: .None
+		failClipboard: .None
+		failIme: .None
 		presentCount: 0
 		lastWidth: 0 as I32
 		lastHeight: 0 as I32
 		lastFrame: List[U8].New()
+		clipboardText: ""
+		imeRect: ImeCursorRect{}
 	}
 }
 
@@ -35,7 +43,41 @@ fun MockSetFailNext(m: ^MockWindowState, op: String, kind: WindowErrorKind) -> U
 		m.failPresent = .Some(kind)
 		return .Ok(.())
 	}
+	if op == "clipboard" {
+		m.failClipboard = .Some(kind)
+		return .Ok(.())
+	}
+	if op == "ime" {
+		m.failIme = .Some(kind)
+		return .Ok(.())
+	}
 	.Err(WindowError.New(.InvalidArgument, "unknown mock fail-injection op: " + op))
+}
+
+fun MockGetClipboardText(m: ^MockWindowState) -> String ! WindowError {
+	if let .Some(kind) = m.failClipboard {
+		m.failClipboard = .None
+		return .Err(WindowError.New(kind, "mock fault injected for GetClipboardText"))
+	}
+	.Ok(m.clipboardText)
+}
+
+fun MockSetClipboardText(m: ^MockWindowState, text: String) -> Unit ! WindowError {
+	if let .Some(kind) = m.failClipboard {
+		m.failClipboard = .None
+		return .Err(WindowError.New(kind, "mock fault injected for SetClipboardText"))
+	}
+	m.clipboardText = text
+	.Ok(.())
+}
+
+fun MockSetImeCursorRect(m: ^MockWindowState, rect: ImeCursorRect) -> Unit ! WindowError {
+	if let .Some(kind) = m.failIme {
+		m.failIme = .None
+		return .Err(WindowError.New(kind, "mock fault injected for SetImeCursorRect"))
+	}
+	m.imeRect = rect
+	.Ok(.())
 }
 
 fun MockDrainEvents(m: ^MockWindowState, maxEventsPerPoll: I64) -> List[WindowEvent] ! WindowError {
@@ -96,6 +138,10 @@ fun MockPresentRgba(
 fun MockClear(m: ^MockWindowState) {
 	m.events.Clear()
 	m.lastFrame.Clear()
+	m.clipboardText = ""
+	m.imeRect = ImeCursorRect{}
 	m.failPoll = .None
 	m.failPresent = .None
+	m.failClipboard = .None
+	m.failIme = .None
 }
