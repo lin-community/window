@@ -1,6 +1,8 @@
 # window
 
-Cross-platform native window, input event queue, `RGBA8888` software presentation, and native surface handle bindings for [Lin](https://github.com/linlang-dev/lin) — loaded dynamically via [`dynload`](https://github.com/lin-community/dynload) with **zero third-party C DLLs** (no GLFW / SDL3 / Raylib).
+English | [简体中文](README.zh-CN.md)
+
+Cross-platform native window, input event queue, `RGBA8888` software presentation, and native surface handle bindings for [Lin](https://github.com/linlang-dev/lin) (`>= 0.22.0`) — loaded dynamically via [`dynload`](https://github.com/lin-community/dynload) with **zero third-party C DLLs** (no GLFW / SDL3 / Raylib).
 
 > **Note:** This is an `(ffi)` package. `lin.toml` intentionally omits `pure` so the package index classifies it accurately. A deterministic in-memory `MockWindow` backend is included for headless tests and CI.
 
@@ -14,13 +16,18 @@ Cross-platform native window, input event queue, `RGBA8888` software presentatio
 | Linux | Wayland (`libwayland-client.so.0` + `xdg-shell`) with graceful X11 (`libX11.so.6` + `Xutf8LookupString`/selection atoms + optional GLX) fallback | **Native implementation** (Wayland-first, automatic X11 fallback) |
 | Non-desktop (`wasm32` / `js` / `bare`) | Stub fallback | `Window.Open` returns `.Err(.UnsupportedPlatform)`; `Window.OpenMock` works |
 
+## Requirements
+
+- **Lin**: `>= 0.22.0`
+- **Dependency**: `"lin-community/dynload" = ">=0.1.4"`
+
 ## Quick Start
 
 Add to `lin.toml`:
 
 ```toml
 [dependencies]
-window = { pkg = "lin-community/window", version = ">=0.1.0" }
+window = { pkg = "lin-community/window", version = "0.1.1" }
 ```
 
 Example:
@@ -65,7 +72,9 @@ All system dynamic libraries are loaded via `dynload.SafeRegistry` and retained 
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.21.3`, `aarch64-macos`, `warmup=50ms`, idle serial run):
+Latest recorded medians (`aarch64-macos`): `ConvertRgbaToBgra720p` `467.4 us` (`7.35 GB/s`), `StridePad` `115.4 us` (`7.44 GB/s`), `MockPresentRgba320p` `18.3 us`, `MockPollEvents128` `15.3 us`.
+
+Historical measurement (`lin bench . --samples 5 --time 200ms`, `lin 0.21.3`, `aarch64-macos`, `warmup=50ms`, idle serial run):
 
 | Benchmark | Median | Variance | Throughput | Allocs/op | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |

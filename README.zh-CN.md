@@ -1,6 +1,8 @@
 # window
 
-面向 [Lin](https://github.com/linlang-dev/lin) 的跨平台原生窗口、输入事件队列、`RGBA8888` 软件呈现与原生渲染表面句柄绑定库。所有系统库均通过 [`dynload`](https://github.com/lin-community/dynload) 动态加载，**零第三方 C DLL**（不依赖 GLFW / SDL3 / Raylib）。
+[English](README.md) | 简体中文
+
+面向 [Lin](https://github.com/linlang-dev/lin)（`>= 0.22.0`）的跨平台原生窗口、输入事件队列、`RGBA8888` 软件呈现与原生渲染表面句柄绑定库。所有系统库均通过 [`dynload`](https://github.com/lin-community/dynload) 动态加载，**零第三方 C DLL**（不依赖 GLFW / SDL3 / Raylib）。
 
 > **说明：** 本包为 `(ffi)` 绑定层，`lin.toml` 不手写 `pure` 字段，由官方索引器自动识别为非纯 Lin。内置确定性内存后端 `MockWindow` 用于无头测试与 CI。
 
@@ -14,13 +16,18 @@
 | Linux | Wayland（`libwayland-client.so.0` + `xdg-shell`）并自动优雅回退至 X11（`libX11.so.6` + `Xutf8LookupString`/剪贴板原子 + 可选 GLX） | **原生实现**（优先 Wayland，缺省自动回退 X11） |
 | 非桌面目标（`wasm32` / `js` / `bare`） | Stub 回退 | `Window.Open` 返回 `.Err(.UnsupportedPlatform)`；`Window.OpenMock` 正常可用 |
 
+## 环境要求
+
+- **Lin**：`>= 0.22.0`
+- **依赖**：`"lin-community/dynload" = ">=0.1.4"`
+
 ## 快速开始
 
 在 `lin.toml` 中添加依赖：
 
 ```toml
 [dependencies]
-window = { pkg = "lin-community/window", version = ">=0.1.0" }
+window = { pkg = "lin-community/window", version = "0.1.1" }
 ```
 
 示例：
@@ -65,7 +72,9 @@ fun RunFrame() -> Unit ! window.WindowError {
 
 ## Performance Baselines（性能基线）
 
-实测环境：`lin bench . --samples 5 --time 200ms`（`lin 0.21.3`，`aarch64-macos`，`warmup=50ms`，空闲机单队列串行采集）：
+最新参考中位数（`aarch64-macos`）：`ConvertRgbaToBgra720p` `467.4 us`（`7.35 GB/s`）、`StridePad` `115.4 us`（`7.44 GB/s`）、`MockPresentRgba320p` `18.3 us`、`MockPollEvents128` `15.3 us`。
+
+历史实测环境：`lin bench . --samples 5 --time 200ms`（`lin 0.21.3`，`aarch64-macos`，`warmup=50ms`，空闲机单队列串行采集）：
 
 | Benchmark | Median | Variance | Throughput | Allocs/op | 备注 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
