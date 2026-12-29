@@ -313,6 +313,7 @@ fun PlatformGetClipboardText(b: NativeBackend) -> String ! WindowError {
 	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
 	let msg1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
 	let msgUtf8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*U8]()
+	// SAFETY: Invokes `+[NSPasteboard generalPasteboard]` with exact ObjC IMP signature.
 	let pb = match unsafe { msg0.Call(pbCls, selGeneral) } {
 		.Some(p) => p
 		.None => return .Ok("")
@@ -321,11 +322,14 @@ fun PlatformGetClipboardText(b: NativeBackend) -> String ! WindowError {
 		.Some(t) => t
 		.None => return .Ok("")
 	}
+	// SAFETY: Invokes `-[NSPasteboard stringForType:]` on live `pb` and `pbType`.
 	let nsStr = match unsafe { msg1.Call(pb, selStringForType, pbType) } {
 		.Some(s) => s
 		.None => return .Ok("")
 	}
+	// SAFETY: Invokes `-[NSString UTF8String]` returning an autoreleased NUL-terminated UTF-8 C string.
 	match unsafe { msgUtf8.Call(nsStr, selUtf8) } {
+		// SAFETY: `cptr` is a valid NUL-terminated UTF-8 C string owned by the active autorelease pool.
 		.Some(cptr) => .Ok(unsafe { sffi.StringFromC(cptr) })
 		.None => .Ok("")
 	}
@@ -356,6 +360,7 @@ fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! Windo
 	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
 	let msgI64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I64]()
 	let msgSet = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> U8]()
+	// SAFETY: Invokes `+[NSPasteboard generalPasteboard]` with exact ObjC IMP signature.
 	let pb = match unsafe { msg0.Call(pbCls, selGeneral) } {
 		.Some(p) => p
 		.None => return .Err(WindowError.New(.PresentFailed, "NSPasteboard generalPasteboard returned nil"))
@@ -368,7 +373,9 @@ fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! Windo
 		.Some(t) => t
 		.None => return .Err(WindowError.New(.InvalidArgument, "failed to allocate pasteboard type NSString"))
 	}
+	// SAFETY: Invokes `-[NSPasteboard clearContents]` on live `pb`.
 	_ = unsafe { msgI64.Call(pb, selClear) }
+	// SAFETY: Invokes `-[NSPasteboard setString:forType:]` on live `pb`, `nsText`, and `pbType`.
 	let ok = unsafe { msgSet.Call(pb, selSet, nsText, pbType) }
 	if ok == 0u8 {
 		return .Err(WindowError.New(.PresentFailed, "NSPasteboard setString:forType: failed"))
@@ -386,6 +393,7 @@ fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit 
 	if let .Some(cls) = MacClass(api, "NSTextInputContext") {
 		if let .Some(selCur) = MacSel(api, "currentInputContext") {
 			let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+			// SAFETY: Invokes `+[NSTextInputContext currentInputContext]` with exact ObjC IMP signature.
 			if let .Some(ctx) = unsafe { msg0.Call(cls, selCur) } {
 				if let .Some(selInv) = MacSel(api, "invalidateCharacterCoordinates") {
 					let msgVoid = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()

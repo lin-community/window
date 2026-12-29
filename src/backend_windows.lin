@@ -1,6 +1,6 @@
 //! Windows Win32 + GDI + optional WGL 3.3 Core backend (`user32.dll`, `gdi32.dll`, `kernel32.dll`, `opengl32.dll`).
 //!
-//! STATUS: **Experimental** — compile-checked against Lin 0.21.3 CI, pending real Windows desktop smoke verification.
+//! STATUS: **Experimental** — compile-checked against Lin 0.22.0-rc.1 CI, pending real Windows desktop smoke verification.
 
 @file:When(BuildTarget.OS == .Windows)
 
@@ -566,6 +566,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 				regFn.Call(&wc)
 			}
 			if atom == 0u16 {
+				// SAFETY: Queries thread-local Win32 error code immediately after failed `RegisterClassExA`.
 				let errCode = unsafe { getErrFn.Call() }
 				if errCode != ERROR_CLASS_ALREADY_EXISTS {
 					return errCode as I64
@@ -586,6 +587,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		WS_FIXED_WINDOW
 	}
 	let createFn = api.createWindowExA.AsFunc[(U32, *U8, *U8, U32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
+	// SAFETY: `ccls` and `ctitle` are pinned NUL-terminated strings valid for synchronous `CreateWindowExA`.
 	let hwndOpt = WithCStringPtr(className) { ccls =>
 		WithCStringPtr(cfg.title) { ctitle =>
 			unsafe {

@@ -303,9 +303,11 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	let internAtom = api.xInternAtom.AsFunc[(*ffi.CVoid, *U8, I32) -> U64]()
 	let setProtocols = api.xSetWmProtocols.AsFunc[(*ffi.CVoid, U64, *U64, I32) -> I32]()
 
-	// SAFETY: `display` is live for all X11 setup calls below.
+	// SAFETY: `display` is a live X11 `Display*` for `XDefaultScreen`.
 	let screen = unsafe { defScreen.Call(display) }
+	// SAFETY: `display` and `screen` are valid for `XRootWindow`.
 	let root = unsafe { rootWin.Call(display, screen) }
+	// SAFETY: Creates a simple top-level X11 window on live `display`/`root` with validated dimensions.
 	let winId = unsafe {
 		createWin.Call(display, root, 0 as I32, 0 as I32, cfg.width as U32, cfg.height as U32, 0u32, 0u64, 0u64)
 	}
@@ -315,6 +317,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		_ = unsafe { closeDisp.Call(display) }
 		return .Err(WindowError.New(.WindowCreateFailed, "XCreateSimpleWindow returned 0"))
 	}
+	// SAFETY: `ctitle` is a pinned NUL-terminated UTF-8 string valid for synchronous `XStoreName`.
 	_ = WithCStringI64(cfg.title) { ctitle =>
 		unsafe {
 			storeName.Call(display, winId, ctitle) as I64
@@ -325,21 +328,25 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		X11_FOCUS_CHANGE_MASK
 	// SAFETY: Registers standard X11 event mask on live window.
 	_ = unsafe { selectInput.Call(display, winId, mask) }
+	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
 	let wmDelete = WithCStringI64("WM_DELETE_WINDOW") { cname =>
 		unsafe {
 			internAtom.Call(display, cname, 0 as I32) as I64
 		}
 	} as U64
+	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
 	let clipboardAtom = WithCStringI64("CLIPBOARD") { cname =>
 		unsafe {
 			internAtom.Call(display, cname, 0 as I32) as I64
 		}
 	} as U64
+	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
 	let utf8Atom = WithCStringI64("UTF8_STRING") { cname =>
 		unsafe {
 			internAtom.Call(display, cname, 0 as I32) as I64
 		}
 	} as U64
+	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
 	let xdndDropAtom = WithCStringI64("XdndDrop") { cname =>
 		unsafe {
 			internAtom.Call(display, cname, 0 as I32) as I64
@@ -381,7 +388,9 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		let makeCurFn = makeCurSym.AsFunc[(*ffi.CVoid, U64, *ffi.CVoid) -> I32]()
 		// SAFETY: Stack attribute array terminated by 0; `XVisualInfo*` returned by `glXChooseVisual`.
 		if let .Some(vi) = unsafe { chooseFn.Call(display, screen, attribs.AsPtr()) } {
+			// SAFETY: `vi` is a valid `XVisualInfo*` returned by `glXChooseVisual`.
 			if let .Some(ctx) = unsafe { createFn.Call(display, vi, .None, 1 as I32) } {
+				// SAFETY: Binds newly created `GLXContext` to live `display` and `winId`.
 				if unsafe { makeCurFn.Call(display, winId, ctx) } != 0 as I32 {
 					glxCtx = .Some(ctx)
 				}
@@ -597,6 +606,7 @@ fun X11PresentRgba(
 			// SAFETY: Frees only the `XImage` header allocated by `XCreateImage`.
 			_ = unsafe { freeFn.Call(xImg) }
 		}
+		// SAFETY: Flushes pending X11 drawing requests on live `display`.
 		_ = unsafe { flushFn.Call(display) }
 	}
 	.Ok(.())
@@ -707,6 +717,7 @@ fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! Windo
 				}
 			}
 			let flushFn = x.api.xFlush.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Flushes X11 clipboard selection ownership request on live `disp`.
 			_ = unsafe { flushFn.Call(disp) }
 		}
 		b.x11 = .Some(x)

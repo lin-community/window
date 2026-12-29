@@ -94,17 +94,20 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 					let hDrop = wp as USize as *ffi.CVoid
 					let queryFn = querySym.AsFunc[(*ffi.CVoid, U32, ?*U8, U32) -> U32]()
 					let finFn = finSym.AsFunc[(*ffi.CVoid) -> Unit]()
+					// SAFETY: `hDrop` is the valid `HDROP` handle delivered by `WM_DROPFILES`; index `0xFFFFFFFF` queries count.
 					let fileCount = unsafe { queryFn.Call(hDrop, 0xFFFFFFFFu32, .None, 0u32) }
 					let paths: List[String] = []
 					var fi: U32 = 0u32
 					for fi < fileCount && fi < 256u32 {
 						let pathBuf: Array[U8, 512] = Array.Zero()
+						// SAFETY: `pathBuf` is a 512-byte stack buffer; `511u32` leaves space for trailing NUL.
 						let n = unsafe { queryFn.Call(hDrop, fi, .Some(pathBuf.AsPtr()), 511u32) }
 						if n > 0u32 && n < 512u32 {
 							paths.Push(String.FromBytes(pathBuf.AsSlice()[0..n as I64]))
 						}
 						fi += 1u32
 					}
+					// SAFETY: Releases `HDROP` once after querying all dropped paths.
 					unsafe {
 						finFn.Call(hDrop)
 					}
@@ -121,15 +124,18 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 							let getCtxFn = getCtxSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
 							let getStrFn = getStrSym.AsFunc[(*ffi.CVoid, U32, ?*U8, U32) -> I32]()
 							let relFn = relSym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]()
+							// SAFETY: `hw` is a live `HWND`; acquired `HIMC` is released below via `ImmReleaseContext`.
 							if let .Some(himc) = unsafe { getCtxFn.Call(hw) } {
 								let isCommit = ((lp as U64) & (GCS_RESULTSTR as U64)) != 0u64
 								let flag = if isCommit { GCS_RESULTSTR } else { GCS_COMPSTR }
+								// SAFETY: Passing NULL buffer with size 0 queries the required composition byte length.
 								let need = unsafe { getStrFn.Call(himc, flag, .None, 0u32) }
 								if need > 0 as I32 && need <= 4096 as I32 {
 									var buf = List[U8].WithCapacity(need as I64)
 									EnsureByteListLen(var buf, need as I64)
 									var got: I32 = 0 as I32
 									fixed (buf) {
+										// SAFETY: `buf` is pinned with at least `need` bytes for `ImmGetCompositionStringA`.
 										got = unsafe { getStrFn.Call(himc, flag, .Some(buf.AsPtr()), need as U32) }
 									}
 									if got > 0 as I32 && got <= need {
@@ -141,6 +147,7 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 										}
 									}
 								}
+								// SAFETY: Releases `HIMC` acquired by `ImmGetContext(hw)` above.
 								_ = unsafe { relFn.Call(hw, himc) }
 							}
 						}
@@ -265,21 +272,27 @@ fun PlatformGetClipboardText(b: NativeBackend) -> String ! WindowError {
 	let getFn = getSym.AsFunc[(U32) -> ?*ffi.CVoid]()
 	let lockFn = lockSym.AsFunc[(*ffi.CVoid) -> ?*U8]()
 	let unlockFn = unlockSym.AsFunc[(*ffi.CVoid) -> I32]()
+	// SAFETY: Opens the Win32 clipboard for `b.hwnd`; balanced by `CloseClipboard` in `defer`.
 	if unsafe { openFn.Call(b.hwnd) } == 0 as I32 {
 		return .Ok("")
 	}
 	defer {
+		// SAFETY: Closes the Win32 clipboard opened above.
 		_ = unsafe { closeFn.Call() }
 	}
+	// SAFETY: Clipboard is open; `GetClipboardData(CF_TEXT)` returns a global handle owned by the clipboard.
 	let hMem = match unsafe { getFn.Call(CF_TEXT) } {
 		.Some(h) => h
 		.None => return .Ok("")
 	}
+	// SAFETY: Locks `hMem` returned by `GetClipboardData` to obtain a NUL-terminated `CF_TEXT` pointer.
 	let ptr = match unsafe { lockFn.Call(hMem) } {
 		.Some(p) => p
 		.None => return .Ok("")
 	}
+	// SAFETY: `ptr` is a valid NUL-terminated string while `hMem` is locked.
 	let out = unsafe { sffi.StringFromC(ptr) }
+	// SAFETY: Unlocks `hMem` locked above before returning and closing the clipboard.
 	_ = unsafe { unlockFn.Call(hMem) }
 	.Ok(out)
 }
@@ -320,23 +333,29 @@ fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! Windo
 	let allocFn = allocSym.AsFunc[(U32, USize) -> ?*ffi.CVoid]()
 	let lockFn = lockSym.AsFunc[(*ffi.CVoid) -> ?*U8]()
 	let unlockFn = unlockSym.AsFunc[(*ffi.CVoid) -> I32]()
+	// SAFETY: Opens the Win32 clipboard for `b.hwnd`; balanced by `CloseClipboard` in `defer`.
 	if unsafe { openFn.Call(b.hwnd) } == 0 as I32 {
 		return .Err(WindowError.New(.PresentFailed, "OpenClipboard failed"))
 	}
 	defer {
+		// SAFETY: Closes the Win32 clipboard opened above.
 		_ = unsafe { closeFn.Call() }
 	}
+	// SAFETY: Empties the open Win32 clipboard before setting new `CF_TEXT` data.
 	_ = unsafe { emptyFn.Call() }
 	let n = text.Len()
+	// SAFETY: Allocates `n + 1` moveable global bytes for Win32 clipboard ownership transfer.
 	let hMem = match unsafe { allocFn.Call(GMEM_MOVEABLE, (n + 1) as USize) } {
 		.Some(h) => h
 		.None => return .Err(WindowError.New(.PresentFailed, "GlobalAlloc failed"))
 	}
+	// SAFETY: Locks newly allocated `hMem` of size `n + 1` bytes.
 	let dst = match unsafe { lockFn.Call(hMem) } {
 		.Some(p) => p
 		.None => {
 			if let .Some(freeSym) = b.api.globalFree {
 				let freeFn = freeSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+				// SAFETY: Frees `hMem` on lock failure before ownership transfer.
 				_ = unsafe { freeFn.Call(hMem) }
 			}
 			return .Err(WindowError.New(.PresentFailed, "GlobalLock failed"))
@@ -344,18 +363,23 @@ fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! Windo
 	}
 	var i: I64 = 0
 	for i < n {
+		// SAFETY: `i < n < n + 1`, within the locked `GlobalAlloc` buffer.
 		unsafe {
 			dst[i] = text.ByteAt(i)
 		}
 		i += 1
 	}
+	// SAFETY: Writes trailing NUL terminator at index `n` of the `n + 1`-byte buffer.
 	unsafe {
 		dst[n] = 0u8
 	}
+	// SAFETY: Unlocks `hMem` prior to transferring ownership via `SetClipboardData`.
 	_ = unsafe { unlockFn.Call(hMem) }
+	// SAFETY: Transfers unlocked `hMem` to the open Win32 clipboard; on failure we retain and free it.
 	if unsafe { setFn.Call(CF_TEXT, hMem) } == .None {
 		if let .Some(freeSym) = b.api.globalFree {
 			let freeFn = freeSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+			// SAFETY: `SetClipboardData` failed, so caller still owns and frees `hMem`.
 			_ = unsafe { freeFn.Call(hMem) }
 		}
 		return .Err(WindowError.New(.PresentFailed, "SetClipboardData failed"))
@@ -375,6 +399,7 @@ fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit 
 				let getCtxFn = getCtxSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
 				let setCompFn = setCompSym.AsFunc[(*ffi.CVoid, *WinCompositionForm) -> I32]()
 				let relFn = relSym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]()
+				// SAFETY: `hw` is a live `HWND`; acquired `HIMC` is released below via `ImmReleaseContext`.
 				if let .Some(himc) = unsafe { getCtxFn.Call(hw) } {
 					var form = WinCompositionForm{
 						dwStyle: CFS_POINT | CFS_RECT
@@ -386,7 +411,9 @@ fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit 
 							bottom: rect.y + rect.height
 						}
 					}
+					// SAFETY: `himc` is live and `&form` points to a stack-allocated `@ReprC` `COMPOSITIONFORM`.
 					_ = unsafe { setCompFn.Call(himc, &form) }
+					// SAFETY: Releases `HIMC` acquired by `ImmGetContext(hw)` above.
 					_ = unsafe { relFn.Call(hw, himc) }
 				}
 			}

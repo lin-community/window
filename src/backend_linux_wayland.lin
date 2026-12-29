@@ -108,19 +108,20 @@ fun WaylandPresentRgba(
 	strideBytes: I32,
 	var scratch: List[U8],
 ) -> Unit ! WindowError {
-	let disp = match b.display {
-		.Some(d) => d
-		.None => return .Err(WindowError.New(.PresentFailed, "Wayland display is unavailable"))
+	_ = pixels
+	_ = width
+	_ = height
+	_ = strideBytes
+	_ = scratch
+	if b.closed || b.display == .None {
+		return .Err(WindowError.New(.PresentFailed, "Wayland display is unavailable"))
 	}
-	let tightBytes = width as I64 * height as I64 * 4
-	EnsureByteListLen(var scratch, tightBytes)
-	ConvertRgbaToBgraRaw(pixels, width, height, strideBytes, var scratch)
-	b.width = width
-	b.height = height
-	if b.api.Flush(disp) < 0 as I32 {
-		return .Err(WindowError.New(.PresentFailed, "wl_display_flush failed"))
-	}
-	.Ok(.())
+	// Fail-closed: software RGBA presentation on Wayland requires generated protocol
+	// interface descriptors for wl_shm_pool / wl_buffer / wl_surface_attach / wl_surface_commit.
+	.Err(WindowError.New(
+		.UnsupportedPlatform,
+		"Wayland software RGBA presentation requires wl_shm_pool/wl_buffer/wl_surface_attach/wl_surface_commit protocol support; unset WAYLAND_DISPLAY to use X11 fallback",
+	))
 }
 
 fun WaylandScaleFactor(b: WaylandBackend) -> F64 {
@@ -128,23 +129,35 @@ fun WaylandScaleFactor(b: WaylandBackend) -> F64 {
 }
 
 fun WaylandGetClipboardText(b: WaylandBackend) -> String ! WindowError {
-	.Ok(b.clipboardText)
+	if b.closed || b.display == .None {
+		return .Err(WindowError.New(.Closed, "Wayland display is unavailable"))
+	}
+	.Err(WindowError.New(
+		.UnsupportedPlatform,
+		"Wayland clipboard read requires wl_data_device protocol support; unset WAYLAND_DISPLAY to use X11 fallback",
+	))
 }
 
 fun WaylandSetClipboardText(var b: WaylandBackend, text: String) -> Unit ! WindowError {
-	b.clipboardText = text
-	if let .Some(disp) = b.display {
-		_ = b.api.Flush(disp)
+	_ = text
+	if b.closed || b.display == .None {
+		return .Err(WindowError.New(.Closed, "Wayland display is unavailable"))
 	}
-	.Ok(.())
+	.Err(WindowError.New(
+		.UnsupportedPlatform,
+		"Wayland clipboard write requires wl_data_device protocol support; unset WAYLAND_DISPLAY to use X11 fallback",
+	))
 }
 
 fun WaylandSetImeCursorRect(var b: WaylandBackend, rect: ImeCursorRect) -> Unit ! WindowError {
-	b.imeRect = rect
-	if let .Some(disp) = b.display {
-		_ = b.api.Flush(disp)
+	_ = rect
+	if b.closed || b.display == .None {
+		return .Err(WindowError.New(.Closed, "Wayland display is unavailable"))
 	}
-	.Ok(.())
+	.Err(WindowError.New(
+		.UnsupportedPlatform,
+		"Wayland IME cursor positioning requires zwp_text_input_v3 protocol support; unset WAYLAND_DISPLAY to use X11 fallback",
+	))
 }
 
 fun WaylandCloseWindow(var b: WaylandBackend) {

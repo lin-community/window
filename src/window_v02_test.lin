@@ -153,43 +153,12 @@ fun TestClipboardImeFileDropAndScaleFactorMock(t: ^testing.Test) {
 }
 
 @Test
-fun TestNativeWaylandClientDynamicLoaderAndRace(t: ^testing.Test) {
+fun TestWaylandCandidatesAndConcurrentClipboardImeRace(t: ^testing.Test) {
 	// Candidate resolution always includes standard libwayland-client.so.0 paths.
 	let cands = ResolveWaylandLibraryCandidates("")
 	t.Assert(cands.Len() >= 2, "must include Wayland shared library defaults")
 
-	let wlPath = match os.LookupEnv("LIN_WAYLAND_LIB") {
-		.Some(p) => p
-		.None => return
-	}
-	if wlPath.Len() == 0 {
-		return
-	}
-
-	let api = match LoadWaylandClientApi(wlPath) {
-		.Ok(a) => a
-		.Err(e) => {
-			t.Fail("LoadWaylandClientApi failed: " + e.ToString())
-			return
-		}
-	}
-	t.Assert(api.ResolvedSymbolCount() >= 16, "expected >= 16 resolved Wayland client C ABI symbols")
-	let disp = match api.Connect("wayland-test-0") {
-		.Some(d) => d
-		.None => {
-			t.Fail("wl_display_connect returned null")
-			return
-		}
-	}
-	t.Equal(api.GetFd(disp), 7 as I32, "wl_display_get_fd")
-	t.Equal(api.Roundtrip(disp), 1 as I32, "wl_display_roundtrip #1")
-	t.Equal(api.Roundtrip(disp), 2 as I32, "wl_display_roundtrip #2")
-	t.Equal(api.DispatchPending(disp), 0 as I32, "wl_display_dispatch_pending")
-	t.Equal(api.Flush(disp), 0 as I32, "wl_display_flush")
-	t.Assert(api.ProxyGetVersion(disp) == 4u32, "wl_proxy_get_version")
-	api.Disconnect(disp)
-
-	// Concurrent clipboard + IME + scale-factor race check on MockWindow.
+	// Concurrent clipboard + IME + scale-factor race check on MockWindow (always runs).
 	var win = match Window.OpenMock(WindowConfig.Default()) {
 		.Ok(w) => w
 		.Err(e) => {
@@ -238,4 +207,42 @@ fun TestNativeWaylandClientDynamicLoaderAndRace(t: ^testing.Test) {
 		sum += task.Join()
 	}
 	t.Equal(sum, 400, "concurrent clipboard+IME race operations")
+}
+
+@Test
+fun TestNativeWaylandClientDynamicLoader(t: ^testing.Test) {
+	let wlPath = match os.LookupEnv("LIN_WAYLAND_LIB") {
+		.Some(p) => p
+		.None => {
+			t.Skip("LIN_WAYLAND_LIB not set")
+			return
+		}
+	}
+	if wlPath.Len() == 0 {
+		t.Skip("LIN_WAYLAND_LIB is empty")
+		return
+	}
+
+	let api = match LoadWaylandClientApi(wlPath) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("LoadWaylandClientApi failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(api.ResolvedSymbolCount() >= 16, "expected >= 16 resolved Wayland client C ABI symbols")
+	let disp = match api.Connect("wayland-test-0") {
+		.Some(d) => d
+		.None => {
+			t.Fail("wl_display_connect returned null")
+			return
+		}
+	}
+	t.Equal(api.GetFd(disp), 7 as I32, "wl_display_get_fd")
+	t.Equal(api.Roundtrip(disp), 1 as I32, "wl_display_roundtrip #1")
+	t.Equal(api.Roundtrip(disp), 2 as I32, "wl_display_roundtrip #2")
+	t.Equal(api.DispatchPending(disp), 0 as I32, "wl_display_dispatch_pending")
+	t.Equal(api.Flush(disp), 0 as I32, "wl_display_flush")
+	t.Assert(api.ProxyGetVersion(disp) == 4u32, "wl_proxy_get_version")
+	api.Disconnect(disp)
 }

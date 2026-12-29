@@ -180,6 +180,7 @@ def WaylandClientApi {
 			// SAFETY: Passing NULL connects to the default Wayland display socket.
 			return unsafe { fnConn.Call(.None) }
 		}
+		// SAFETY: `cname` is a pinned NUL-terminated UTF-8 string valid for the synchronous `wl_display_connect` call.
 		WithCStringPtr(displayName, cname => unsafe { fnConn.Call(.Some(cname)) })
 	}
 
@@ -195,6 +196,7 @@ def WaylandClientApi {
 	/// Executes `wl_display_roundtrip` on a live `wl_display*`.
 	pub fun Roundtrip(self, display: *ffi.CVoid) -> I32 {
 		let fnRt = self.displayRoundtrip.AsFunc[(*ffi.CVoid) -> I32]()
+		// SAFETY: `display` is a live `wl_display*` returned by `wl_display_connect`.
 		unsafe {
 			fnRt.Call(display)
 		}
@@ -203,6 +205,7 @@ def WaylandClientApi {
 	/// Dispatches queued Wayland events without blocking (`wl_display_dispatch_pending`).
 	pub fun DispatchPending(self, display: *ffi.CVoid) -> I32 {
 		let fnPend = self.displayDispatchPending.AsFunc[(*ffi.CVoid) -> I32]()
+		// SAFETY: `display` is a live `wl_display*` returned by `wl_display_connect`.
 		unsafe {
 			fnPend.Call(display)
 		}
@@ -211,6 +214,7 @@ def WaylandClientApi {
 	/// Flushes outbound Wayland requests (`wl_display_flush`).
 	pub fun Flush(self, display: *ffi.CVoid) -> I32 {
 		let fnFlush = self.displayFlush.AsFunc[(*ffi.CVoid) -> I32]()
+		// SAFETY: `display` is a live `wl_display*` returned by `wl_display_connect`.
 		unsafe {
 			fnFlush.Call(display)
 		}
@@ -221,6 +225,7 @@ def WaylandClientApi {
 		match self.displayGetFd {
 			.Some(sym) => {
 				let fnFd = sym.AsFunc[(*ffi.CVoid) -> I32]()
+				// SAFETY: `display` is a live `wl_display*` and `wl_display_get_fd` takes `struct wl_display*`.
 				unsafe {
 					fnFd.Call(display)
 				}
@@ -234,6 +239,7 @@ def WaylandClientApi {
 		match self.proxyGetVersion {
 			.Some(sym) => {
 				let fnVer = sym.AsFunc[(*ffi.CVoid) -> U32]()
+				// SAFETY: `proxy` is a live `wl_proxy*` object owned by the Wayland client.
 				unsafe {
 					fnVer.Call(proxy)
 				}
@@ -246,6 +252,7 @@ def WaylandClientApi {
 	pub fun ProxyDestroy(self, proxy: *ffi.CVoid) {
 		if let .Some(sym) = self.proxyDestroy {
 			let fnDest = sym.AsFunc[(*ffi.CVoid) -> Unit]()
+			// SAFETY: `proxy` is a live `wl_proxy*` destroyed at most once.
 			unsafe {
 				fnDest.Call(proxy)
 			}

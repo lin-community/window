@@ -76,9 +76,7 @@ fun ConvertRgbaToBgraRaw(src: Slice[U8], width: I32, height: I32, strideBytes: I
 		return
 	}
 	fixed (src, dst) {
-		// SAFETY: Bounds above guarantee `srcPtr` is valid for `[0, (h-1)*stride + rowBytes)`
-		// and `dstPtr` is valid for `[0, tightBytes)`; loop guards check `rowBytes - col >= 8`
-		// / `rowBytes - col >= 4` before every unaligned word access.
+		// SAFETY: Bounds above guarantee `srcPtr` is valid for `[0, (h-1)*stride + rowBytes)` and `dstPtr` for `[0, tightBytes)`; loop guards check 8/4-byte word bounds before unaligned access.
 		unsafe {
 			let srcPtr = src.AsPtr()
 			let dstPtr = dst.AsPtr()

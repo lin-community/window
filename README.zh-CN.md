@@ -13,13 +13,13 @@
 | 无头环境 / CI / 全目标 | `MockWindow` | **Stable**（已通过功能、对拍、对抗、压测与 `--race` 测试） |
 | macOS (`aarch64-macos` / `x86_64-macos`) | Cocoa（`AppKit` + `CoreGraphics` + `QuartzCore` + 可选 `NSOpenGLContext`） | **原生实现**（需本机 GUI 会话进行真窗冒烟） |
 | Windows | Win32 + GDI `StretchDIBits` + 可选 WGL 3.3 Core | **Experimental（实验性）**（待真机 Windows 桌面冒烟验证） |
-| Linux | Wayland（`libwayland-client.so.0` + `xdg-shell`）并自动优雅回退至 X11（`libX11.so.6` + `Xutf8LookupString`/剪贴板原子 + 可选 GLX） | **原生实现**（优先 Wayland，缺省自动回退 X11） |
+| Linux | Wayland（`libwayland-client.so.0` 连接与事件分发探测；软件 RGBA 呈现、剪贴板与 IME 显式返回 `.UnsupportedPlatform` 避免静默无操作）并自动回退至 X11（`libX11.so.6` + 可选 GLX） | **Experimental（实验性）**（软件 RGBA 呈现建议使用 X11 回退；Wayland 显式 fail-closed） |
 | 非桌面目标（`wasm32` / `js` / `bare`） | Stub 回退 | `Window.Open` 返回 `.Err(.UnsupportedPlatform)`；`Window.OpenMock` 正常可用 |
 
 ## 环境要求
 
 - **Lin**：`>= 0.22.0`
-- **依赖**：`"lin-community/dynload" = ">=0.1.4"`
+- **依赖**：`"lin-community/dynload" = ">=0.1.6"`
 
 ## 快速开始
 
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-window = { pkg = "lin-community/window", version = "0.1.1" }
+window = { pkg = "lin-community/window", version = "0.1.2" }
 ```
 
 示例：
@@ -86,7 +86,7 @@ fun RunFrame() -> Unit ! window.WindowError {
 ## Known Limitations（已知限制）
 
 1. **Windows Win32/WGL 与 Linux X11/GLX 当前标记为 `Experimental`**：这两个后端尚未完成对应桌面环境的真机冒烟验证，不能仅凭 `MockWindow` CI 绿灯视为三端 `Stable`。
-2. **Linux Wayland 优先与 X11 回退**：Linux 后端优先尝试动态加载 `libwayland-client.so.0` + `xdg-shell`（支持 `WAYLAND_DISPLAY` / `LIN_WAYLAND_LIB`），在无 Wayland 会话时自动无感回退至 X11（`libX11.so.6` + `Xutf8LookupString`/剪贴板原子）。
+2. **Linux Wayland 与 X11 如实说明**：设置 `WAYLAND_DISPLAY` / `LIN_WAYLAND_LIB` 时优先探测 `libwayland-client.so.0` 连接与事件分发；但在 Wayland 协议桩（`wl_shm_pool`/`wl_buffer`/`wl_surface_attach`/`wl_surface_commit`、`wl_data_device`、`zwp_text_input_v3`）补齐前，软件 RGBA 呈现、剪贴板与 IME 均显式返回 `.Err(.UnsupportedPlatform)` 拒绝静默成功。如需 Linux 软件 `XPutImage` 呈现请取消 `WAYLAND_DISPLAY` 以走 X11 回退；此外 X11 剪贴板当前仅声明 `CLIPBOARD` 所有权并保存在进程内，X11 `SetImeCursorRect` 仅记录局部坐标（完整 XIM/`SelectionRequest` 协议尚未实现）。
 3. **macOS OpenGL 限制**：Apple 已弃用 OpenGL（最高 4.1 Core），请求 `glMajor = 3, glMinor = 3` 时返回兼容的 Core Profile `NSOpenGLContext`。后续 Metal 渲染可直接消费 `NativeSurfaceHandle.layerHandle`。
 4. **主线程约束**：Cocoa `AppKit` 与 Win32 `HWND` 消息泵应在创建窗口的 OS 线程（macOS 为主线程）调用 `PollEvents` 与 `PresentRgba`。
 5. **软件呈现路径**：`PresentRgba` 为 CPU `RGBA8888` 到系统位图的呈现路径；高帧率 3D 渲染建议开启 `enableGlContext = true` 并搭配 `gfx-ffi`。

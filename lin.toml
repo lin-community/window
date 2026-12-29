@@ -1,6 +1,6 @@
 [package]
 name = "window"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Cross-platform native window, event queue, RGBA8888 presentation, and surface handle bindings via dynload (zero third-party C DLLs), with deterministic MockWindow backend."
@@ -8,4 +8,4 @@ description_zh = "基于 dynload 动态加载的跨平台原生窗口、事件�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/dynload" = ">=0.1.4"
+"lin-community/dynload" = ">=0.1.6"
