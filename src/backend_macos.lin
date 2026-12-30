@@ -27,6 +27,7 @@ const NS_EV_LEFT_DRAGGED: U64 = 6u64
 const NS_EV_RIGHT_DRAGGED: U64 = 7u64
 const NS_EV_KEY_DOWN: U64 = 10u64
 const NS_EV_KEY_UP: U64 = 11u64
+const NS_EV_FLAGS_CHANGED: U64 = 12u64
 const NS_EV_SCROLL_WHEEL: U64 = 22u64
 const NS_EV_OTHER_DOWN: U64 = 25u64
 const NS_EV_OTHER_UP: U64 = 26u64
@@ -46,6 +47,10 @@ struct MacWindowApi {
 	objcGetClass: dynload.DynSymbol
 	selRegisterName: dynload.DynSymbol
 	objcMsgSend: dynload.DynSymbol
+	objcMsgSendStret: ?dynload.DynSymbol
+	objcAllocateClassPair: dynload.DynSymbol
+	objcRegisterClassPair: dynload.DynSymbol
+	classAddMethod: dynload.DynSymbol
 	cgColorSpaceCreateDeviceRGB: dynload.DynSymbol
 	cgColorSpaceRelease: dynload.DynSymbol
 	cgDataProviderCreateWithData: dynload.DynSymbol
@@ -64,6 +69,7 @@ struct NativeBackend {
 	lastWidth: I32
 	lastHeight: I32
 	lastScale: F64
+	lastModFlags: U64
 	imeRect: ImeCursorRect
 	wasVisible: Bool
 	emittedClose: Bool
@@ -112,6 +118,13 @@ fun ResolveMacWindowApi(handle: dynload.DynHandle, path: String) -> MacWindowApi
 	let getClassSym = try dynload.Sym(handle, "objc_getClass")
 	let selSym = try dynload.Sym(handle, "sel_registerName")
 	let msgSym = try dynload.Sym(handle, "objc_msgSend")
+	let stretSym: ?dynload.DynSymbol = match dynload.Sym(handle, "objc_msgSend_stret") {
+		.Ok(sym) => .Some(sym)
+		.Err(_) => .None
+	}
+	let allocPairSym = try dynload.Sym(handle, "objc_allocateClassPair")
+	let regPairSym = try dynload.Sym(handle, "objc_registerClassPair")
+	let addMethodSym = try dynload.Sym(handle, "class_addMethod")
 	// Keep system frameworks mapped for process lifetime via intentional retention (no premature dlclose).
 	_ = try dynload.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
 	let cg = try dynload.Open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
@@ -126,6 +139,10 @@ fun ResolveMacWindowApi(handle: dynload.DynHandle, path: String) -> MacWindowApi
 		objcGetClass: getClassSym
 		selRegisterName: selSym
 		objcMsgSend: msgSym
+		objcMsgSendStret: stretSym
+		objcAllocateClassPair: allocPairSym
+		objcRegisterClassPair: regPairSym
+		classAddMethod: addMethodSym
 		cgColorSpaceCreateDeviceRGB: csCreate
 		cgColorSpaceRelease: csRelease
 		cgDataProviderCreateWithData: dpCreate
@@ -263,6 +280,7 @@ fun MacEnsureAppReady(api: MacWindowApi) -> ?*ffi.CVoid {
 			// SAFETY: Non-variadic `objc_msgSend` matches `-[NSApplication setActivationPolicy:]`.
 			_ = unsafe { msgI64.Call(app, selPolicy, NS_APP_POLICY_REGULAR) }
 		}
+		MacAttachAppDelegate(api, app)
 		if let .Some(selFinish) = MacSel(api, "finishLaunching") {
 			let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
 			// SAFETY: Marks `NSApplication` launch complete for custom polling loop.
@@ -373,7 +391,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	defer {
 		MacPoolDrain(api, pool)
 	}
-	_ = MacEnsureAppReady(api)
+	let app = MacEnsureAppReady(api)
 	let winCls = match MacClass(api, "NSWindow") {
 		.Some(c) => c
 		.None => return .Err(WindowError.New(.WindowCreateFailed, "missing NSWindow class"))
@@ -436,6 +454,12 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			msgVoidU8.Call(win, selRelOnClose, 0u8)
 		}
 	}
+	if let .Some(selAcceptMove) = MacSel(api, "setAcceptsMouseMovedEvents:") {
+		// SAFETY: Enable mouse-moved (hover) event delivery on live `NSWindow*`.
+		unsafe {
+			msgVoidU8.Call(win, selAcceptMove, 1u8)
+		}
+	}
 	if let .Some(selTitle) = MacSel(api, "setTitle:") {
 		if let .Some(nsTitle) = MacNSString(api, cfg.title) {
 			// SAFETY: `win` and `nsTitle` are valid Cocoa objects.
@@ -443,6 +467,15 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 				msgVoid1.Call(win, selTitle, .Some(nsTitle))
 			}
 		}
+	}
+	if let .Some(dropView) = MacCreateDropView(api, cfg.width as F64, cfg.height as F64) {
+		if let .Some(selSetCv) = MacSel(api, "setContentView:") {
+			// SAFETY: Installs `LinWindowDropView` as window `contentView`; `NSWindow` retains it.
+			unsafe {
+				msgVoid1.Call(win, selSetCv, .Some(dropView))
+			}
+		}
+		MacRelease(api, .Some(dropView))
 	}
 	var contentView: ?*ffi.CVoid = .None
 	if let .Some(selCv) = MacSel(api, "contentView") {
@@ -475,6 +508,10 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	let csCreateFn = api.cgColorSpaceCreateDeviceRGB.AsFunc[() -> ?*ffi.CVoid]()
 	// SAFETY: Creates retained RGB color space released in `PlatformCloseWindow`.
 	let colorSpace = unsafe { csCreateFn.Call() }
+	let scale = MacQueryScale(api, .Some(win))
+	if let .Some(l) = layer {
+		MacSetLayerScale(api, l, scale)
+	}
 	if let .Some(selCenter) = MacSel(api, "center") {
 		// SAFETY: Centers window on screen.
 		unsafe {
@@ -482,6 +519,14 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		}
 	}
 	if cfg.visible {
+		if let .Some(a) = app {
+			if let .Some(selAct) = MacSel(api, "activateIgnoringOtherApps:") {
+				// SAFETY: Activates application so launched window immediately receives keyboard & mouse focus.
+				unsafe {
+					msgVoidU8.Call(a, selAct, 1u8)
+				}
+			}
+		}
 		if let .Some(selShow) = MacSel(api, "makeKeyAndOrderFront:") {
 			// SAFETY: Orders window front and makes it key.
 			unsafe {
@@ -489,7 +534,6 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			}
 		}
 	}
-	let scale = MacQueryScale(api, .Some(win))
 	let handle = NativeSurfaceHandle{
 		backend: .MacOSCocoa
 		windowHandle: win as USize
@@ -517,6 +561,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 			lastWidth: cfg.width
 			lastHeight: cfg.height
 			lastScale: scale
+			lastModFlags: 0u64
 			imeRect: ImeCursorRect{}
 			wasVisible: cfg.visible
 			emittedClose: false

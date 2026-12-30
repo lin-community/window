@@ -1,7 +1,6 @@
 //! Windows key mapping, DPI, GL context, and window open operations.
 @file:When(BuildTarget.OS == .Windows)
 
-import core.atomic
 import core.ffi
 import dynload
 
@@ -206,7 +205,10 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 				lpszClassName: .Some(cname)
 				hIconSm: .None
 			}
-			let atom = CallWinRegisterClassExA(regFn, &wc)
+			let atom = unsafe {
+				// SAFETY: `&wc` points to a stack-allocated initialized `WNDCLASSEXA` valid for synchronous `RegisterClassExA`.
+				CallWinRegisterClassExA(regFn, &wc)
+			}
 			if atom == 0u16 {
 				// SAFETY: Queries thread-local Win32 error code immediately after failed `RegisterClassExA`.
 				let errCode = unsafe { getErrFn.Call() }

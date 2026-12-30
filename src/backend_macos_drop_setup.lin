@@ -1,0 +1,333 @@
+//! macOS Cocoa dynamic ObjC class registration (`LinWindowAppDelegate` & `LinWindowDropView`),
+//! initialization of the C-heap drop queue, and `PollEvents` drain into `WindowEvent.FileDrop`.
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.alloc
+import core.atomic
+import core.ffi
+import dynload
+import std.ffi as sffi
+
+let gMacDropInitLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gMacAppDelegate: atomic.Ptr[ffi.CVoid] = atomic.Ptr[ffi.CVoid].Null()
+
+fun MacRetainNSString(api: MacWindowApi, text: String) -> ?*ffi.CVoid {
+	let s = match MacNSString(api, text) {
+		.Some(v) => v
+		.None => return .None
+	}
+	if let .Some(selRetain) = MacSel(api, "retain") {
+		let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+		// SAFETY: Retains `NSString*` so it outlives the current `NSAutoreleasePool` for process lifetime.
+		return unsafe { msg0.Call(s, selRetain) }
+	}
+	.None
+}
+
+fun MacEnsureDropState(api: MacWindowApi) -> ?*MacDropState {
+	if let .Some(existing) = gMacDropState.Load() {
+		return .Some(existing)
+	}
+	gMacDropInitLock.Acquire()
+	defer {
+		gMacDropInitLock.Release()
+	}
+	if let .Some(existing) = gMacDropState.Load() {
+		return .Some(existing)
+	}
+	// SAFETY: Allocates one zeroed process-lifetime C-heap `MacDropState` accessible from `@NoGC` IMPs.
+	let st = match unsafe { alloc.TryAlloc[MacDropState](1) } {
+		.Some(p) => p
+		.None => return .None
+	}
+	let msgAddr = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]().Addr()
+	// SAFETY: Exclusive initialization of freshly allocated `MacDropState` before atomic publication.
+	unsafe {
+		st[0] = MacDropState{
+			msgSendAddr: msgAddr
+			nsUrlClass: MacClass(api, "NSURL")
+			selCount: MacSel(api, "count")
+			selObjAtIndex: MacSel(api, "objectAtIndex:")
+			selIsFileUrl: MacSel(api, "isFileURL")
+			selPath: MacSel(api, "path")
+			selUtf8: MacSel(api, "UTF8String")
+			selReplyOpen: MacSel(api, "replyToOpenOrPrint:")
+			selActivate: MacSel(api, "activateIgnoringOtherApps:")
+			selWindows: MacSel(api, "windows")
+			selMakeKey: MacSel(api, "makeKeyAndOrderFront:")
+			selDragPb: MacSel(api, "draggingPasteboard")
+			selPropListForType: MacSel(api, "propertyListForType:")
+			selPbItems: MacSel(api, "pasteboardItems")
+			selStrForType: MacSel(api, "stringForType:")
+			selUrlWithStr: MacSel(api, "URLWithString:")
+			nsFilenamesType: MacRetainNSString(api, "NSFilenamesPboardType")
+			nsFileUrlType: MacRetainNSString(api, "public.file-url")
+			count: 0
+			paths: Array.Zero()
+		}
+	}
+	gMacDropState.Store(.Some(st))
+	.Some(st)
+}
+
+fun MacAddObjcMethod(api: MacWindowApi, cls: *ffi.CVoid, selName: String, impAddr: USize, types: String) {
+	let sel = match MacSel(api, selName) {
+		.Some(s) => s
+		.None => return
+	}
+	let addFn = api.classAddMethod.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, *U8) -> U8]()
+	let impPtr = impAddr as *ffi.CVoid
+	// SAFETY: `ct` is a NUL-terminated ObjC type encoding string valid for synchronous `class_addMethod`.
+	_ = WithCStringI64(types) { ct =>
+		unsafe {
+			addFn.Call(cls, sel, impPtr, ct) as I64
+		}
+	}
+}
+
+fun MacEnsureDelegateClass(api: MacWindowApi) -> ?*ffi.CVoid {
+	if let .Some(existing) = MacClass(api, "LinWindowAppDelegate") {
+		return .Some(existing)
+	}
+	let superCls = match MacClass(api, "NSObject") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let allocPair = api.objcAllocateClassPair.AsFunc[(*ffi.CVoid, *U8, USize) -> ?*ffi.CVoid]()
+	let regPair = api.objcRegisterClassPair.AsFunc[(*ffi.CVoid) -> Unit]()
+	// SAFETY: Allocates new ObjC class pair `"LinWindowAppDelegate"` inheriting from `NSObject`.
+	let cls = match WithCStringPtr("LinWindowAppDelegate", c => unsafe { allocPair.Call(superCls, c, 0usize) }) {
+		.Some(c) => c
+		.None => return MacClass(api, "LinWindowAppDelegate")
+	}
+	MacAddObjcMethod(
+		api,
+		cls,
+		"application:openURLs:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> Unit]
+			.Of(MacImpAppOpenURLs)
+			.Addr(),
+		"v@:@@",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"application:openFiles:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> Unit]
+			.Of(MacImpAppOpenFiles)
+			.Addr(),
+		"v@:@@",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"application:openFile:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> U8]
+			.Of(MacImpAppOpenFile)
+			.Addr(),
+		"B@:@@",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"applicationShouldHandleReopen:hasVisibleWindows:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, U8) -> U8]
+			.Of(MacImpAppShouldReopen)
+			.Addr(),
+		"B@:@B",
+	)
+	// SAFETY: Registers `LinWindowAppDelegate` once after adding all delegate IMPs.
+	unsafe {
+		regPair.Call(cls)
+	}
+	.Some(cls)
+}
+
+fun MacEnsureDropViewClass(api: MacWindowApi) -> ?*ffi.CVoid {
+	if let .Some(existing) = MacClass(api, "LinWindowDropView") {
+		return .Some(existing)
+	}
+	let superCls = match MacClass(api, "NSView") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let allocPair = api.objcAllocateClassPair.AsFunc[(*ffi.CVoid, *U8, USize) -> ?*ffi.CVoid]()
+	let regPair = api.objcRegisterClassPair.AsFunc[(*ffi.CVoid) -> Unit]()
+	// SAFETY: Allocates new ObjC class pair `"LinWindowDropView"` inheriting from `NSView`.
+	let cls = match WithCStringPtr("LinWindowDropView", c => unsafe { allocPair.Call(superCls, c, 0usize) }) {
+		.Some(c) => c
+		.None => return MacClass(api, "LinWindowDropView")
+	}
+	MacAddObjcMethod(
+		api,
+		cls,
+		"draggingEntered:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> U64].Of(MacImpDraggingEntered).Addr(),
+		"Q@:@",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"draggingUpdated:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> U64].Of(MacImpDraggingUpdated).Addr(),
+		"Q@:@",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"prepareForDragOperation:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> U8].Of(MacImpPrepareForDrag).Addr(),
+		"B@:@",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"performDragOperation:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> U8].Of(MacImpPerformDrag).Addr(),
+		"B@:@",
+	)
+	// SAFETY: Registers `LinWindowDropView` once after adding all dragging-destination IMPs.
+	unsafe {
+		regPair.Call(cls)
+	}
+	.Some(cls)
+}
+
+fun MacAttachAppDelegate(api: MacWindowApi, app: *ffi.CVoid) {
+	_ = MacEnsureDropState(api)
+	let dlgCls = match MacEnsureDelegateClass(api) {
+		.Some(c) => c
+		.None => return
+	}
+	let selAlloc = match MacSel(api, "alloc") {
+		.Some(s) => s
+		.None => return
+	}
+	let selInit = match MacSel(api, "init") {
+		.Some(s) => s
+		.None => return
+	}
+	let selSetDlg = match MacSel(api, "setDelegate:") {
+		.Some(s) => s
+		.None => return
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+	// SAFETY: Allocates and initializes one retained `LinWindowAppDelegate` for process lifetime.
+	let dlg = match unsafe { msg0.Call(dlgCls, selAlloc) } {
+		.Some(a) => match unsafe { msg0.Call(a, selInit) } {
+			.Some(d) => d
+			.None => return
+		}
+		.None => return
+	}
+	gMacAppDelegate.Store(.Some(dlg))
+	// SAFETY: Attaches retained `LinWindowAppDelegate` to `NSApplication` before `finishLaunching`.
+	unsafe {
+		msgVoid1.Call(app, selSetDlg, dlg)
+	}
+}
+
+fun MacCreateDropView(api: MacWindowApi, width: F64, height: F64) -> ?*ffi.CVoid {
+	let st = match MacEnsureDropState(api) {
+		.Some(p) => p
+		.None => return .None
+	}
+	let viewCls = match MacEnsureDropViewClass(api) {
+		.Some(c) => c
+		.None => return .None
+	}
+	let selAlloc = match MacSel(api, "alloc") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let selInitFrame = match MacSel(api, "initWithFrame:") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgInitRect = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64, F64, F64) -> ?*ffi.CVoid]()
+	// SAFETY: Allocates `LinWindowDropView` via `+[LinWindowDropView alloc]`.
+	let raw = match unsafe { msg0.Call(viewCls, selAlloc) } {
+		.Some(v) => v
+		.None => return .None
+	}
+	// SAFETY: Initializes `LinWindowDropView` with `NSRect(0, 0, width, height)` via `initWithFrame:`.
+	let view = match unsafe {
+		msgInitRect.Call(raw, selInitFrame, 0.0, 0.0, width, height)
+	} {
+		.Some(v) => v
+		.None => {
+			MacRelease(api, .Some(raw))
+			return .None
+		}
+	}
+	if let .Some(arrCls) = MacClass(api, "NSArray") {
+		if let .Some(selArrWith) = MacSel(api, "arrayWithObjects:count:") {
+			if let .Some(selRegDrag) = MacSel(api, "registerForDraggedTypes:") {
+				// SAFETY: `st` retained pasteboard type `NSString*`s remain valid for process lifetime.
+				let t0 = unsafe { st[0].nsFileUrlType }
+				let t1 = unsafe { st[0].nsFilenamesType }
+				if t0 != .None && t1 != .None {
+					let objs: Array[?*ffi.CVoid, 2] = [t0, t1]
+					let msgArr = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *?*ffi.CVoid, U64) -> ?*ffi.CVoid]()
+					let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+					// SAFETY: Stack array holds two valid retained `NSString*` pasteboard types for `arrayWithObjects:count:`.
+					if let .Some(typesArr) = unsafe { msgArr.Call(arrCls, selArrWith, objs.AsPtr(), 2u64) } {
+						// SAFETY: Registers `LinWindowDropView` for Finder drag-and-drop types.
+						unsafe {
+							msgVoid1.Call(view, selRegDrag, typesArr)
+						}
+					}
+				}
+			}
+		}
+	}
+	.Some(view)
+}
+
+fun MacDrainDroppedPaths(maxEvents: I64, var out: List[WindowEvent], var count: I64, var dropped: I64) {
+	let st = match gMacDropState.Load() {
+		.Some(p) => p
+		.None => return
+	}
+	var localPtrs: Array[?*U8, 256] = Array.Zero()
+	var n: I64 = 0
+	MacDropLockAcquire()
+	// SAFETY: `st` is protected by `gMacDropSpin`; snapshot raw pointers and reset queue without GC allocation.
+	unsafe {
+		n = st[0].count
+		var i: I64 = 0
+		for i < n && i < MAC_DROP_QUEUE_CAP {
+			localPtrs[i] = st[0].paths[i]
+			st[0].paths[i] = .None
+			i += 1
+		}
+		st[0].count = 0
+	}
+	MacDropLockRelease()
+	if n <= 0 {
+		return
+	}
+	let paths: List[String] = List[String].WithCapacity(n)
+	var prev = ""
+	var i: I64 = 0
+	for i < n && i < MAC_DROP_QUEUE_CAP {
+		if let .Some(p) = localPtrs[i] {
+			// SAFETY: `p` is a NUL-terminated C-heap path copy allocated by `MacDropPushCString`, freed immediately below.
+			let s = unsafe { sffi.StringFromC(p) }
+			unsafe {
+				alloc.Free(p)
+			}
+			if s.Len() > 0 && s != prev {
+				paths.Push(s)
+				prev = s
+			}
+		}
+		i += 1
+	}
+	if paths.Len() > 0 {
+		MacPushEvent(WindowEvent.FileDrop{ paths: paths }, maxEvents, var out, var count, var dropped)
+	}
+}

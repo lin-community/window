@@ -1,0 +1,374 @@
+//! macOS Cocoa live ABI verification tests (`MacRect`/`MacPoint` struct return, `contentsScale`,
+//! mouse coordinate Y-flip, modifier key transitions, and UTF-8 `TextInput` decoding).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.OS == .MacOS)
+
+import core.ffi
+import std.testing
+
+@Test
+fun TestMacOSCocoaStructReturnAbiAndHiddenWindow(t: ^testing.Test) {
+	var cfg = WindowConfig.Default()
+	cfg.title = "Lin ABI Probe"
+	cfg.width = 640 as I32
+	cfg.height = 480 as I32
+	cfg.visible = false
+	var opened = match PlatformOpenWindow(cfg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PlatformOpenWindow failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		PlatformCloseWindow(var opened.backend)
+	}
+	let api = opened.backend.api
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+
+	// 1. Verify 32-byte `MacRect` HFA return from `-[NSView bounds]` on real Cocoa `NSWindow`.
+	match MacQueryViewBounds(api, opened.backend.contentView) {
+		.Some(rect) => {
+			t.Equal(rect.x, 0.0, "contentView.bounds.x")
+			t.Equal(rect.y, 0.0, "contentView.bounds.y")
+			t.Equal(rect.w, 640.0, "contentView.bounds.w")
+			t.Equal(rect.h, 480.0, "contentView.bounds.h")
+		}
+		.None => t.Fail("MacQueryViewBounds returned None")
+	}
+
+	// 2. Verify `acceptsMouseMovedEvents` is enabled and `CALayer.contentsScale` matches window scale.
+	if let .Some(win) = opened.backend.window {
+		if let .Some(selAcc) = MacSel(api, "acceptsMouseMovedEvents") {
+			let msgU8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U8]()
+			// SAFETY: Queries scalar `BOOL` (`U8 != 0u8`) on live `NSWindow*`.
+			let acc = unsafe { msgU8.Call(win, selAcc) != 0u8 }
+			t.Assert(acc, "NSWindow acceptsMouseMovedEvents must be YES")
+		}
+	}
+	if let .Some(layer) = opened.backend.layer {
+		if let .Some(selCS) = MacSel(api, "contentsScale") {
+			let msgF64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> F64]()
+			// SAFETY: Queries scalar `CGFloat` (`F64`) on live `CALayer*`.
+			let cs = unsafe { msgF64.Call(layer, selCS) }
+			t.Equal(cs, opened.scale, "CALayer.contentsScale matches window backingScaleFactor")
+		}
+	}
+
+	// 3. Verify 16-byte `MacPoint` HFA return from `-[NSEvent locationInWindow]` on a synthetic `NSEvent`.
+	let evCls = match MacClass(api, "NSEvent") {
+		.Some(c) => c
+		.None => {
+			t.Fail("missing NSEvent class")
+			return
+		}
+	}
+	let selMouseEv = match MacSel(
+		api,
+		"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+	) {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing NSEvent mouseEventWithType selector")
+			return
+		}
+	}
+	let selLoc = MacSel(api, "locationInWindow")
+	let msgMakeMouse = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, U64, F64, F64, U64, F64, I64, ?*ffi.CVoid, I64, I64, F32) -> ?*ffi.CVoid]()
+	// SAFETY: Creates synthetic `NSEvent*` at Cocoa point `(123.5, 45.25)` inside active autorelease pool.
+	let synthEv = match unsafe {
+		msgMakeMouse.Call(evCls, selMouseEv, NS_EV_LEFT_DOWN, 123.5, 45.25, 0u64, 0.0, 0, .None, 1, 1, 1.0 as F32)
+	} {
+		.Some(e) => e
+		.None => {
+			t.Fail("synthetic NSEvent creation returned nil")
+			return
+		}
+	}
+	let pt = MacEventLocationInWindow(api, synthEv, selLoc)
+	t.Equal(pt.x, 123.5, "locationInWindow.x")
+	t.Equal(pt.y, 45.25, "locationInWindow.y")
+	let flipped = MacConvertCocoaPoint(pt, 480 as I32)
+	t.Equal(flipped.0, 123.5, "client x")
+	t.Equal(flipped.1, 434.75, "client y flipped from 480")
+
+	// 4. Verify `PlatformPresentRgba` with Retina physical dimensions does NOT overwrite logical `lastWidth`/`lastHeight`.
+	let physW: I32 = 1280 as I32
+	let physH: I32 = 960 as I32
+	let pixels = List[U8].WithCapacity(physW as I64 * physH as I64 * 4)
+	var pi: I64 = 0
+	let totalBytes = physW as I64 * physH as I64 * 4
+	for pi < totalBytes {
+		pixels.Push(255u8)
+		pi += 1
+	}
+	var scratch: List[U8] = []
+	match PlatformPresentRgba(var opened.backend, pixels.AsSlice(), physW, physH, physW * 4 as I32, var scratch) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("PlatformPresentRgba failed: " + e.ToString())
+	}
+	t.Equal(opened.backend.lastWidth, 640 as I32, "PresentRgba must keep logical lastWidth")
+	t.Equal(opened.backend.lastHeight, 480 as I32, "PresentRgba must keep logical lastHeight")
+
+	// 5. Verify `PlatformPollEvents` works cleanly on the hidden window.
+	var evs: List[WindowEvent] = []
+	match PlatformPollEvents(var opened.backend, 64, var evs) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("PlatformPollEvents failed: " + e.ToString())
+	}
+	t.Equal(opened.backend.lastWidth, 640 as I32, "PollEvents logical width remains 640")
+	t.Equal(opened.backend.lastHeight, 480 as I32, "PollEvents logical height remains 480")
+
+	// 6. Verify dynamic resize via `-[NSWindow setContentSize:]` emits `WindowEvent.Resized`.
+	if let .Some(win) = opened.backend.window {
+		if let .Some(selSetSize) = MacSel(api, "setContentSize:") {
+			let msgSetSize = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64) -> Unit]()
+			// SAFETY: `CGSize` is passed as two `F64` registers (`d0, d1`) on AAPCS64 / SysV x86_64.
+			unsafe {
+				msgSetSize.Call(win, selSetSize, 800.0, 600.0)
+			}
+			var resizeEvs: List[WindowEvent] = []
+			match PlatformPollEvents(var opened.backend, 64, var resizeEvs) {
+				.Ok(_) => {}
+				.Err(e) => t.Fail("PlatformPollEvents after resize failed: " + e.ToString())
+			}
+			t.Equal(opened.backend.lastWidth, 800 as I32, "resized logical width is 800")
+			t.Equal(opened.backend.lastHeight, 600 as I32, "resized logical height is 600")
+			var sawResize = false
+			var ri: I64 = 0
+			for ri < resizeEvs.Len() {
+				match resizeEvs[ri] {
+					.Resized{ width; height } => {
+						t.Equal(width, 800 as I32)
+						t.Equal(height, 600 as I32)
+						sawResize = true
+					}
+					_ => {}
+				}
+				ri += 1
+			}
+			t.Assert(sawResize, "PlatformPollEvents must emit WindowEvent.Resized after setContentSize:")
+		}
+	}
+}
+
+@Test
+fun TestMacOSCoordsModifiersAndTextInputHelpers(t: ^testing.Test) {
+	// Titlebar click yields negative client Y (`pt.y > logicalHeight`).
+	let tb = MacConvertCocoaPoint(MacPoint{ x: 40.0; y: 495.0 }, 480 as I32)
+	t.Equal(tb.0, 40.0)
+	t.Assert(tb.1 < 0.0, "titlebar click must produce negative client y")
+
+	// UTF-8 text decoding: ASCII + CJK + Emoji, filtering control chars and Apple PUA U+F700..U+F8FF.
+	let cps = MacDecodeUtf8TextCodepoints("A\n\t中🚀\x7F")
+	t.Equal(cps.Len(), 3, "expected 3 printable codepoints")
+	t.Equal(cps[0], 0x41u32, "ASCII 'A'")
+	t.Equal(cps[1], 0x4E2Du32, "CJK '中'")
+	t.Equal(cps[2], 0x1F680u32, "Emoji '🚀'")
+
+	// Apple Private Use Area function key U+F700 (UTF-8: EF 9C 80) and U+F8FF (EF A3 BF) must be filtered out.
+	let puaBytes: List[U8] = [0xEFu8, 0x9Cu8, 0x80u8, 0xEFu8, 0xA3u8, 0xBFu8, 0x61u8]
+	let puaCps = MacDecodeUtf8TextCodepoints(String.FromBytes(puaBytes.AsSlice()))
+	t.Equal(puaCps.Len(), 1, "PUA function keys must be filtered")
+	t.Equal(puaCps[0], 0x61u32, "only 'a' remains")
+
+	// Modifier transitions emit KeyDown then KeyUp for Shift/Ctrl/Alt/Super.
+	var cfg = WindowConfig.Default()
+	cfg.width = 200 as I32
+	cfg.height = 150 as I32
+	cfg.visible = false
+	var opened = match PlatformOpenWindow(cfg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PlatformOpenWindow failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		PlatformCloseWindow(var opened.backend)
+	}
+	var evs: List[WindowEvent] = []
+	var count: I64 = 0
+	var dropped: I64 = 0
+	MacSyncModifiers(var opened.backend, NS_MOD_CMD | NS_MOD_SHIFT, 64, var evs, var count, var dropped)
+	MacSyncModifiers(var opened.backend, NS_MOD_CMD, 64, var evs, var count, var dropped)
+	MacSyncModifiers(var opened.backend, 0u64, 64, var evs, var count, var dropped)
+	t.Equal(evs.Len(), 4, "expected 4 modifier events")
+	match evs[0] {
+		.KeyDown{ key; repeat } => {
+			match key {
+				.LeftShift => {}
+				_ => t.Fail("expected LeftShift down")
+			}
+			t.Assert(!repeat)
+		}
+		_ => t.Fail("expected KeyDown[0]")
+	}
+	match evs[1] {
+		.KeyDown{ key; repeat } => {
+			match key {
+				.LeftSuper => {}
+				_ => t.Fail("expected LeftSuper down")
+			}
+			t.Assert(!repeat)
+		}
+		_ => t.Fail("expected KeyDown[1]")
+	}
+	match evs[2] {
+		.KeyUp{ key } => match key {
+			.LeftShift => {}
+			_ => t.Fail("expected LeftShift up")
+		}
+		_ => t.Fail("expected KeyUp[2]")
+	}
+	match evs[3] {
+		.KeyUp{ key } => match key {
+			.LeftSuper => {}
+			_ => t.Fail("expected LeftSuper up")
+		}
+		_ => t.Fail("expected KeyUp[3]")
+	}
+}
+
+@Test
+fun TestMacOSAppDelegateAndDropViewFileDrop(t: ^testing.Test) {
+	var cfg = WindowConfig.Default()
+	cfg.title = "Lin Drop Probe"
+	cfg.width = 480 as I32
+	cfg.height = 320 as I32
+	cfg.visible = false
+	var win = match Window.Open(cfg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("Window.Open failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+	let api = match LoadMacWindowApi() {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("LoadMacWindowApi failed: " + e.ToString())
+			return
+		}
+	}
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgU8Obj = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> U8]()
+
+	// 1. Verify `NSApplication` delegate is attached and is `LinWindowAppDelegate`.
+	let app = match MacEnsureAppReady(api) {
+		.Some(a) => a
+		.None => {
+			t.Fail("MacEnsureAppReady returned None")
+			return
+		}
+	}
+	let selDlg = match MacSel(api, "delegate") {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing delegate selector")
+			return
+		}
+	}
+	// SAFETY: Queries `-[NSApplication delegate]` on live shared `NSApplication`.
+	let dlg = match unsafe { msg0.Call(app, selDlg) } {
+		.Some(d) => d
+		.None => {
+			t.Fail("NSApplication delegate must be attached")
+			return
+		}
+	}
+	let selIsKind = match MacSel(api, "isKindOfClass:") {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing isKindOfClass: selector")
+			return
+		}
+	}
+	let dlgCls = match MacClass(api, "LinWindowAppDelegate") {
+		.Some(c) => c
+		.None => {
+			t.Fail("missing LinWindowAppDelegate class")
+			return
+		}
+	}
+	// SAFETY: Checks `-[delegate isKindOfClass:LinWindowAppDelegate]` returning scalar `BOOL`.
+	t.Assert(unsafe { msgU8Obj.Call(dlg, selIsKind, dlgCls) != 0u8 }, "delegate must be LinWindowAppDelegate")
+
+	// 2. Verify `contentView` is `LinWindowDropView`.
+	let handle = win.NativeHandle()
+	t.Assert(handle.displayOrView != 0usize, "contentView handle must be non-zero")
+	let viewPtr = handle.displayOrView as *ffi.CVoid
+	let dropCls = match MacClass(api, "LinWindowDropView") {
+		.Some(c) => c
+		.None => {
+			t.Fail("missing LinWindowDropView class")
+			return
+		}
+	}
+	// SAFETY: Checks `-[contentView isKindOfClass:LinWindowDropView]` returning scalar `BOOL`.
+	t.Assert(unsafe { msgU8Obj.Call(viewPtr, selIsKind, dropCls) != 0u8 }, "contentView must be LinWindowDropView")
+
+	// 2b. Verify `LinWindowDropView` dragging-destination methods respond cleanly.
+	if let .Some(selEnt) = MacSel(api, "draggingEntered:") {
+		let msgU64Opt = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> U64]()
+		// SAFETY: Invokes `-[LinWindowDropView draggingEntered:nil]` returning `NSDragOperationCopy`.
+		t.Equal(unsafe { msgU64Opt.Call(viewPtr, selEnt, .None) }, NS_DRAG_OP_COPY, "draggingEntered returns Copy")
+	}
+	if let .Some(selPrep) = MacSel(api, "prepareForDragOperation:") {
+		let msgU8Opt = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> U8]()
+		// SAFETY: Invokes `-[LinWindowDropView prepareForDragOperation:nil]` returning `YES`.
+		t.Assert(unsafe { msgU8Opt.Call(viewPtr, selPrep, .None) != 0u8 }, "prepareForDragOperation returns YES")
+	}
+
+	// 3. Call `application:openFile:` on the live delegate and assert `win.PollEvents()` emits `WindowEvent.FileDrop`.
+	let selOpenFile = match MacSel(api, "application:openFile:") {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing application:openFile: selector")
+			return
+		}
+	}
+	let testPath = match MacNSString(api, "/tmp/acorn-dock-test.acorn") {
+		.Some(s) => s
+		.None => {
+			t.Fail("failed to create test NSString")
+			return
+		}
+	}
+	let msgOpenFile = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> U8]()
+	// SAFETY: Invokes `-[LinWindowAppDelegate application:openFile:]` with live app and `NSString*`.
+	let handled = unsafe { msgOpenFile.Call(dlg, selOpenFile, app, testPath) }
+	t.Assert(handled != 0u8, "application:openFile: must return YES")
+
+	let evs = match win.PollEvents() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("PollEvents failed: " + e.ToString())
+			return
+		}
+	}
+	var sawDrop = false
+	var i: I64 = 0
+	for i < evs.Len() {
+		match evs[i] {
+			.FileDrop{ paths } => {
+				t.Equal(paths.Len(), 1, "expected 1 dropped path")
+				t.Equal(paths[0], "/tmp/acorn-dock-test.acorn", "dropped path matches")
+				sawDrop = true
+			}
+			_ => {}
+		}
+		i += 1
+	}
+	t.Assert(sawDrop, "PollEvents must emit WindowEvent.FileDrop after application:openFile:")
+}

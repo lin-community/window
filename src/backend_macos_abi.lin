@@ -1,0 +1,269 @@
+//! macOS Cocoa ABI struct-return helpers (`MacPoint`, `MacRect`), coordinate conversion,
+//! Retina `CALayer.contentsScale`, modifier key transitions, and UTF-8 `TextInput` decoding.
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.ffi
+import std.ffi as sffi
+
+// NSEventModifierFlags bit masks
+const NS_MOD_SHIFT: U64 = 1u64 << 17
+const NS_MOD_CTRL: U64 = 1u64 << 18
+const NS_MOD_ALT: U64 = 1u64 << 19
+const NS_MOD_CMD: U64 = 1u64 << 20
+const NS_MOD_TRACKED: U64 = NS_MOD_SHIFT | NS_MOD_CTRL | NS_MOD_ALT | NS_MOD_CMD
+
+/// C-ABI `CGPoint` / `NSPoint` (16 bytes: 2-double HFA returned in `d0..d1` on ARM64 / `xmm0..xmm1` on x86_64).
+@ReprC
+struct MacPoint {
+	x: F64
+	y: F64
+}
+
+/// C-ABI `CGRect` / `NSRect` (32 bytes: 4-double HFA returned in `d0..d3` on ARM64; `objc_msgSend_stret` on x86_64).
+@ReprC
+struct MacRect {
+	x: F64
+	y: F64
+	w: F64
+	h: F64
+}
+
+@When(BuildTarget.ARCH == .AArch64)
+fun MacMsgSendRect(api: MacWindowApi, target: *ffi.CVoid, sel: *ffi.CVoid) -> ?MacRect {
+	let msgRect = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> MacRect]()
+	// SAFETY: On ARM64 DarwinPCS, 4-double `CGRect` HFA is returned in `d0..d3` via `objc_msgSend`.
+	.Some(unsafe { msgRect.Call(target, sel) })
+}
+
+@When(BuildTarget.ARCH != .AArch64)
+fun MacMsgSendRect(api: MacWindowApi, target: *ffi.CVoid, sel: *ffi.CVoid) -> ?MacRect {
+	let stret = match api.objcMsgSendStret {
+		.Some(sym) => sym
+		.None => return .None
+	}
+	let msgStret = stret.AsFunc[(*MacRect, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+	var out = MacRect{
+		x: 0.0
+		y: 0.0
+		w: 0.0
+		h: 0.0
+	}
+	// SAFETY: On x86_64 SysV ABI, 32-byte `CGRect` uses `objc_msgSend_stret` writing into stack-allocated `out`.
+	unsafe {
+		msgStret.Call(&out, target, sel)
+	}
+	.Some(out)
+}
+
+fun MacQueryViewBounds(api: MacWindowApi, view: ?*ffi.CVoid) -> ?MacRect {
+	let cv = match view {
+		.Some(v) => v
+		.None => return .None
+	}
+	let selBounds = match MacSel(api, "bounds") {
+		.Some(s) => s
+		.None => return .None
+	}
+	MacMsgSendRect(api, cv, selBounds)
+}
+
+fun MacEventLocationInWindow(api: MacWindowApi, ev: *ffi.CVoid, selLoc: ?*ffi.CVoid) -> MacPoint {
+	let sel = match selLoc {
+		.Some(s) => s
+		.None => return MacPoint{ x: 0.0; y: 0.0 }
+	}
+	let msgPt = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> MacPoint]()
+	// SAFETY: `-[NSEvent locationInWindow]` returns 16-byte `NSPoint` (`d0..d1` ARM64 / `xmm0..xmm1` x86_64).
+	unsafe {
+		msgPt.Call(ev, sel)
+	}
+}
+
+fun MacConvertCocoaPoint(pt: MacPoint, logicalHeight: I32) -> struct(F64, F64) {
+	let mx = pt.x
+	let my = logicalHeight as F64 - pt.y
+	.(mx, my)
+}
+
+fun MacSetLayerScale(api: MacWindowApi, layer: *ffi.CVoid, scale: F64) {
+	if !IsFinitePositiveScale(scale) {
+		return
+	}
+	if let .Some(selScale) = MacSel(api, "setContentsScale:") {
+		let msgVoidF64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64) -> Unit]()
+		// SAFETY: Invokes `-[CALayer setContentsScale:]` with scalar `CGFloat` (`F64`).
+		unsafe {
+			msgVoidF64.Call(layer, selScale, scale)
+		}
+	}
+}
+
+fun MacPushEvent(ev: WindowEvent, maxEvents: I64, var out: List[WindowEvent], var count: I64, var dropped: I64) {
+	if count < maxEvents {
+		out.Push(ev)
+		count += 1
+	} else {
+		dropped += 1
+	}
+}
+
+fun MacSyncBounds(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent], var count: I64, var dropped: I64) {
+	if let .Some(rect) = MacQueryViewBounds(b.api, b.contentView) {
+		if rect.w > 0.0 && rect.h > 0.0 && rect.w <= MAX_WINDOW_DIM as F64 && rect.h <= MAX_WINDOW_DIM as F64 {
+			let lw = (rect.w + 0.5) as I32
+			let lh = (rect.h + 0.5) as I32
+			if lw > 0 as I32 && lh > 0 as I32 && (lw != b.lastWidth || lh != b.lastHeight) {
+				b.lastWidth = lw
+				b.lastHeight = lh
+				MacPushEvent(WindowEvent.Resized{ width: lw; height: lh }, maxEvents, var out, var count, var dropped)
+			}
+		}
+	}
+}
+
+fun MacEmitModTransition(
+	prev: U64,
+	curr: U64,
+	mask: U64,
+	key: KeyCode,
+	maxEvents: I64,
+	var out: List[WindowEvent],
+	var count: I64,
+	var dropped: I64,
+) {
+	let wasDown = (prev & mask) != 0u64
+	let isDown = (curr & mask) != 0u64
+	if !wasDown && isDown {
+		MacPushEvent(WindowEvent.KeyDown{ key: key; repeat: false }, maxEvents, var out, var count, var dropped)
+	} else if wasDown && !isDown {
+		MacPushEvent(WindowEvent.KeyUp{ key: key }, maxEvents, var out, var count, var dropped)
+	}
+}
+
+fun MacSyncModifiers(
+	var b: NativeBackend,
+	rawFlags: U64,
+	maxEvents: I64,
+	var out: List[WindowEvent],
+	var count: I64,
+	var dropped: I64,
+) {
+	let curr = rawFlags & NS_MOD_TRACKED
+	let prev = b.lastModFlags
+	if curr == prev {
+		return
+	}
+	b.lastModFlags = curr
+	MacEmitModTransition(prev, curr, NS_MOD_SHIFT, .LeftShift, maxEvents, var out, var count, var dropped)
+	MacEmitModTransition(prev, curr, NS_MOD_CTRL, .LeftCtrl, maxEvents, var out, var count, var dropped)
+	MacEmitModTransition(prev, curr, NS_MOD_ALT, .LeftAlt, maxEvents, var out, var count, var dropped)
+	MacEmitModTransition(prev, curr, NS_MOD_CMD, .LeftSuper, maxEvents, var out, var count, var dropped)
+}
+
+fun MacIsPrintableTextCodepoint(cp: U32) -> Bool {
+	if cp < 0x20u32 || cp == 0x7Fu32 {
+		return false
+	}
+	// Exclude Apple Private Use Area function keys (U+F700..U+F8FF).
+	if cp >= 0xF700u32 && cp <= 0xF8FFu32 {
+		return false
+	}
+	true
+}
+
+fun MacDecodeUtf8TextCodepoints(text: String) -> List[U32] {
+	let out: List[U32] = []
+	let n = text.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = text.ByteAt(i)
+		if b0 < 0x80u8 {
+			let cp = b0 as U32
+			if MacIsPrintableTextCodepoint(cp) {
+				out.Push(cp)
+			}
+			i += 1
+		} else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+			let b1 = text.ByteAt(i + 1)
+			if (b1 & 0xC0u8) == 0x80u8 {
+				let cp = (((b0 & 0x1Fu8) as U32) << 6) | ((b1 & 0x3Fu8) as U32)
+				if cp >= 0x80u32 && MacIsPrintableTextCodepoint(cp) {
+					out.Push(cp)
+				}
+				i += 2
+			} else {
+				i += 1
+			}
+		} else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+			let b1 = text.ByteAt(i + 1)
+			let b2 = text.ByteAt(i + 2)
+			if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+				let cp = (((b0 & 0x0Fu8) as U32) << 12) | (((b1 & 0x3Fu8) as U32) << 6) | ((b2 & 0x3Fu8) as U32)
+				if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) && MacIsPrintableTextCodepoint(cp) {
+					out.Push(cp)
+				}
+				i += 3
+			} else {
+				i += 1
+			}
+		} else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+			let b1 = text.ByteAt(i + 1)
+			let b2 = text.ByteAt(i + 2)
+			let b3 = text.ByteAt(i + 3)
+			if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+				let cp = (((b0 & 0x07u8) as U32) << 18) | (((b1 & 0x3Fu8) as U32) << 12) |
+					(((b2 & 0x3Fu8) as U32) << 6) | ((b3 & 0x3Fu8) as U32)
+				if cp >= 0x10000u32 && cp <= 0x10FFFFu32 && MacIsPrintableTextCodepoint(cp) {
+					out.Push(cp)
+				}
+				i += 4
+			} else {
+				i += 1
+			}
+		} else {
+			i += 1
+		}
+	}
+	out
+}
+
+fun MacEmitEventTextInput(
+	api: MacWindowApi,
+	ev: *ffi.CVoid,
+	selChars: ?*ffi.CVoid,
+	selUtf8: ?*ffi.CVoid,
+	maxEvents: I64,
+	var out: List[WindowEvent],
+	var count: I64,
+	var dropped: I64,
+) {
+	let sChars = match selChars {
+		.Some(s) => s
+		.None => return
+	}
+	let sUtf8 = match selUtf8 {
+		.Some(s) => s
+		.None => return
+	}
+	let msgObj = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgUtf8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*U8]()
+	// SAFETY: `ev` is a live key-down `NSEvent*`; `-[NSEvent characters]` returns an autoreleased `NSString*`.
+	let nsChars = match unsafe { msgObj.Call(ev, sChars) } {
+		.Some(s) => s
+		.None => return
+	}
+	// SAFETY: `nsChars` is a live `NSString*`; `UTF8String` returns a NUL-terminated UTF-8 C string in the active pool.
+	let cptr = match unsafe { msgUtf8.Call(nsChars, sUtf8) } {
+		.Some(p) => p
+		.None => return
+	}
+	// SAFETY: `cptr` is valid NUL-terminated UTF-8 owned by the active `NSAutoreleasePool`.
+	let text = unsafe { sffi.StringFromC(cptr) }
+	let cps = MacDecodeUtf8TextCodepoints(text)
+	var i: I64 = 0
+	for i < cps.Len() {
+		MacPushEvent(WindowEvent.TextInput{ codepoint: cps[i] }, maxEvents, var out, var count, var dropped)
+		i += 1
+	}
+}

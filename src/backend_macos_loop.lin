@@ -53,12 +53,17 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 
 	let selKeyCode = MacSel(api, "keyCode")
 	let selRepeat = MacSel(api, "isARepeat")
+	let selModFlags = MacSel(api, "modifierFlags")
+	let selChars = MacSel(api, "characters")
+	let selUtf8 = MacSel(api, "UTF8String")
+	let selLoc = MacSel(api, "locationInWindow")
 	let selScrollX = MacSel(api, "scrollingDeltaX")
 	let selScrollY = MacSel(api, "scrollingDeltaY")
 	let selBtnNum = MacSel(api, "buttonNumber")
 
 	var count: I64 = 0
 	var dropped: I64 = 0
+	MacSyncBounds(var b, maxEvents, var out, var count, var dropped)
 	for {
 		// SAFETY: Non-blocking `untilDate` (`0.0s`) polls pending Cocoa events.
 		let untilDate = unsafe { msgDate.Call(dateCls, selDate, 0.0) }
@@ -73,8 +78,19 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 		unsafe {
 			msgVoid1.Call(app, selSend, ev)
 		}
-		var mapped: ?WindowEvent = .None
-		if evType == NS_EV_KEY_DOWN {
+		if evType == NS_EV_FLAGS_CHANGED {
+			if let .Some(sMod) = selModFlags {
+				// SAFETY: `ev` is a live flags-changed `NSEvent*`; `modifierFlags` returns scalar `U64`.
+				let flags = unsafe { msgU64.Call(ev, sMod) }
+				MacSyncModifiers(var b, flags, maxEvents, var out, var count, var dropped)
+			}
+		} else if evType == NS_EV_KEY_DOWN {
+			var flags: U64 = b.lastModFlags
+			if let .Some(sMod) = selModFlags {
+				// SAFETY: `ev` is a live key-down `NSEvent*`; `modifierFlags` returns scalar `U64`.
+				flags = unsafe { msgU64.Call(ev, sMod) }
+				MacSyncModifiers(var b, flags, maxEvents, var out, var count, var dropped)
+			}
 			let kc = match selKeyCode {
 				// SAFETY: `ev` is a live key-down `NSEvent*`; `keyCode` returns scalar `U16`.
 				.Some(s) => MapMacKeyCode(unsafe { msgU16.Call(ev, s) })
@@ -85,14 +101,22 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 				.Some(s) => unsafe { msgU8.Call(ev, s) != 0u8 }
 				.None => false
 			}
-			mapped = .Some(WindowEvent.KeyDown{ key: kc; repeat: rep })
+			MacPushEvent(WindowEvent.KeyDown{ key: kc; repeat: rep }, maxEvents, var out, var count, var dropped)
+			if (flags & (NS_MOD_CMD | NS_MOD_CTRL)) == 0u64 {
+				MacEmitEventTextInput(api, ev, selChars, selUtf8, maxEvents, var out, var count, var dropped)
+			}
 		} else if evType == NS_EV_KEY_UP {
+			if let .Some(sMod) = selModFlags {
+				// SAFETY: `ev` is a live key-up `NSEvent*`; `modifierFlags` returns scalar `U64`.
+				let flags = unsafe { msgU64.Call(ev, sMod) }
+				MacSyncModifiers(var b, flags, maxEvents, var out, var count, var dropped)
+			}
 			let kc = match selKeyCode {
 				// SAFETY: `ev` is a live key-up `NSEvent*`; `keyCode` returns scalar `U16`.
 				.Some(s) => MapMacKeyCode(unsafe { msgU16.Call(ev, s) })
 				.None => KeyCode.Unknown
 			}
-			mapped = .Some(WindowEvent.KeyUp{ key: kc })
+			MacPushEvent(WindowEvent.KeyUp{ key: kc }, maxEvents, var out, var count, var dropped)
 		} else if evType == NS_EV_SCROLL_WHEEL {
 			let dx = match selScrollX {
 				// SAFETY: `ev` is a live scroll-wheel `NSEvent*`; returns scalar `CGFloat` (`F64`).
@@ -104,48 +128,75 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 				.Some(s) => unsafe { msgF64.Call(ev, s) }
 				.None => 0.0
 			}
-			mapped = .Some(WindowEvent.MouseWheel{ deltaX: dx; deltaY: dy })
-		} else if evType == NS_EV_LEFT_DOWN {
-			mapped = .Some(WindowEvent.MouseDown{ button: .Left; x: 0.0; y: 0.0 })
-		} else if evType == NS_EV_LEFT_UP {
-			mapped = .Some(WindowEvent.MouseUp{ button: .Left; x: 0.0; y: 0.0 })
-		} else if evType == NS_EV_RIGHT_DOWN {
-			mapped = .Some(WindowEvent.MouseDown{ button: .Right; x: 0.0; y: 0.0 })
-		} else if evType == NS_EV_RIGHT_UP {
-			mapped = .Some(WindowEvent.MouseUp{ button: .Right; x: 0.0; y: 0.0 })
-		} else if evType == NS_EV_OTHER_DOWN || evType == NS_EV_OTHER_UP {
-			let bn = match selBtnNum {
-				// SAFETY: `ev` is a live other-mouse `NSEvent*`; returns scalar `NSInteger`.
-				.Some(s) => unsafe { msgI64.Call(ev, s) }
-				.None => 2
+			MacPushEvent(WindowEvent.MouseWheel{ deltaX: dx; deltaY: dy }, maxEvents, var out, var count, var dropped)
+		} else if evType == NS_EV_LEFT_DOWN || evType == NS_EV_RIGHT_DOWN || evType == NS_EV_OTHER_DOWN {
+			let pos = MacConvertCocoaPoint(MacEventLocationInWindow(api, ev, selLoc), b.lastHeight)
+			if pos.1 >= 0.0 {
+				let mb: MouseButton = if evType == NS_EV_LEFT_DOWN {
+					.Left
+				} else if evType == NS_EV_RIGHT_DOWN {
+					.Right
+				} else {
+					let bn = match selBtnNum {
+						// SAFETY: `ev` is a live other-mouse `NSEvent*`; returns scalar `NSInteger`.
+						.Some(s) => unsafe { msgI64.Call(ev, s) }
+						.None => 2
+					}
+					if bn == 2 {
+						.Middle
+					} else if bn == 3 {
+						.X1
+					} else if bn == 4 {
+						.X2
+					} else {
+						.Unknown(bn as U32)
+					}
+				}
+				MacPushEvent(
+					WindowEvent.MouseDown{ button: mb; x: pos.0; y: pos.1 },
+					maxEvents,
+					var out,
+					var count,
+					var dropped,
+				)
 			}
-			let mb: MouseButton = if bn == 2 {
-				.Middle
-			} else if bn == 3 {
-				.X1
-			} else if bn == 4 {
-				.X2
+		} else if evType == NS_EV_LEFT_UP || evType == NS_EV_RIGHT_UP || evType == NS_EV_OTHER_UP {
+			let pos = MacConvertCocoaPoint(MacEventLocationInWindow(api, ev, selLoc), b.lastHeight)
+			let mb: MouseButton = if evType == NS_EV_LEFT_UP {
+				.Left
+			} else if evType == NS_EV_RIGHT_UP {
+				.Right
 			} else {
-				.Unknown(bn as U32)
+				let bn = match selBtnNum {
+					// SAFETY: `ev` is a live other-mouse `NSEvent*`; returns scalar `NSInteger`.
+					.Some(s) => unsafe { msgI64.Call(ev, s) }
+					.None => 2
+				}
+				if bn == 2 {
+					.Middle
+				} else if bn == 3 {
+					.X1
+				} else if bn == 4 {
+					.X2
+				} else {
+					.Unknown(bn as U32)
+				}
 			}
-			mapped = .Some(if evType == NS_EV_OTHER_DOWN {
-				WindowEvent.MouseDown{ button: mb; x: 0.0; y: 0.0 }
-			} else {
-				WindowEvent.MouseUp{ button: mb; x: 0.0; y: 0.0 }
-			})
+			MacPushEvent(
+				WindowEvent.MouseUp{ button: mb; x: pos.0; y: pos.1 },
+				maxEvents,
+				var out,
+				var count,
+				var dropped,
+			)
 		} else if evType == NS_EV_MOUSE_MOVED || evType == NS_EV_LEFT_DRAGGED ||
 				evType == NS_EV_RIGHT_DRAGGED || evType == NS_EV_OTHER_DRAGGED {
-			mapped = .Some(WindowEvent.MouseMove{ x: 0.0; y: 0.0 })
-		}
-		if let .Some(me) = mapped {
-			if count < maxEvents {
-				out.Push(me)
-				count += 1
-			} else {
-				dropped += 1
-			}
+			let pos = MacConvertCocoaPoint(MacEventLocationInWindow(api, ev, selLoc), b.lastHeight)
+			MacPushEvent(WindowEvent.MouseMove{ x: pos.0; y: pos.1 }, maxEvents, var out, var count, var dropped)
 		}
 	}
+	MacSyncBounds(var b, maxEvents, var out, var count, var dropped)
+	MacDrainDroppedPaths(maxEvents, var out, var count, var dropped)
 	if b.wasVisible && !b.emittedClose {
 		if let .Some(win) = b.window {
 			if let .Some(selVis) = MacSel(api, "isVisible") {
@@ -155,12 +206,7 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 					let mini = unsafe { msgU8.Call(win, selMini) != 0u8 }
 					if !vis && !mini {
 						b.emittedClose = true
-						if count < maxEvents {
-							out.Push(WindowEvent.CloseRequested)
-							count += 1
-						} else {
-							dropped += 1
-						}
+						MacPushEvent(WindowEvent.CloseRequested, maxEvents, var out, var count, var dropped)
 					}
 				}
 			}
@@ -169,12 +215,10 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 	let newScale = MacQueryScale(api, b.window)
 	if newScale != b.lastScale {
 		b.lastScale = newScale
-		if count < maxEvents {
-			out.Push(WindowEvent.ScaleFactorChanged{ scale: newScale })
-			count += 1
-		} else {
-			dropped += 1
+		if let .Some(l) = b.layer {
+			MacSetLayerScale(api, l, newScale)
 		}
+		MacPushEvent(WindowEvent.ScaleFactorChanged{ scale: newScale }, maxEvents, var out, var count, var dropped)
 	}
 	if dropped > 0 {
 		out.Push(WindowEvent.EventsDropped{ count: dropped })
@@ -267,6 +311,8 @@ fun PlatformPresentRgba(
 		.None => return .Err(WindowError.New(.PresentFailed, "CGImageCreate returned null"))
 	}
 	let pool = MacPoolBegin(api)
+	let curScale = MacQueryScale(api, b.window)
+	MacSetLayerScale(api, layer, curScale)
 	if let .Some(selSetContents) = MacSel(api, "setContents:") {
 		let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
 		// SAFETY: Assigns `CGImageRef` to `CALayer.contents`; layer retains it.
@@ -279,8 +325,6 @@ fun PlatformPresentRgba(
 		imgRelease.Call(cgImg)
 	}
 	MacPoolDrain(api, pool)
-	b.lastWidth = width
-	b.lastHeight = height
 	.Ok(.())
 }
 

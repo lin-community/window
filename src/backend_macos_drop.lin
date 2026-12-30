@@ -1,0 +1,443 @@
+//! macOS Cocoa Dock & window drag-and-drop support (`LinWindowAppDelegate` + `LinWindowDropView`).
+//! All ObjC IMP callbacks are `@NoGC` and push C-heap path copies into a fixed unmanaged queue;
+//! `MacDrainDroppedPaths` drains them into GC `String`s and frees each C buffer on `PollEvents`.
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.alloc
+import core.atomic
+import core.ffi
+import core.mem
+
+const MAC_DROP_QUEUE_CAP: I64 = 256
+const MAC_DROP_MAX_PATH_BYTES: I64 = 4096
+const NS_DRAG_OP_COPY: U64 = 1u64
+const NS_APP_REPLY_SUCCESS: U64 = 0u64
+
+@ReprC
+struct MacDropState {
+	msgSendAddr: USize
+	nsUrlClass: ?*ffi.CVoid
+	selCount: ?*ffi.CVoid
+	selObjAtIndex: ?*ffi.CVoid
+	selIsFileUrl: ?*ffi.CVoid
+	selPath: ?*ffi.CVoid
+	selUtf8: ?*ffi.CVoid
+	selReplyOpen: ?*ffi.CVoid
+	selActivate: ?*ffi.CVoid
+	selWindows: ?*ffi.CVoid
+	selMakeKey: ?*ffi.CVoid
+	selDragPb: ?*ffi.CVoid
+	selPropListForType: ?*ffi.CVoid
+	selPbItems: ?*ffi.CVoid
+	selStrForType: ?*ffi.CVoid
+	selUrlWithStr: ?*ffi.CVoid
+	nsFilenamesType: ?*ffi.CVoid
+	nsFileUrlType: ?*ffi.CVoid
+	count: I64
+	paths: Array[?*U8, 256]
+}
+
+let gMacDropState: atomic.Ptr[MacDropState] = atomic.Ptr[MacDropState].Null()
+let gMacDropSpin: atomic.Bool = atomic.Bool.New(false)
+
+@NoGC
+fun MacDropLockAcquire() {
+	for !gMacDropSpin.CompareExchange(false, true) {
+	}
+}
+
+@NoGC
+fun MacDropLockRelease() {
+	gMacDropSpin.Store(false)
+}
+
+@NoGC
+fun MacDropPushCString(st: *MacDropState, cstr: ?*U8) -> Bool {
+	let src = match cstr {
+		.Some(p) => p
+		.None => return false
+	}
+	var n: I64 = 0
+	for n < MAC_DROP_MAX_PATH_BYTES {
+		// SAFETY: `src` is a NUL-terminated UTF-8 C string returned by `-[NSString UTF8String]`.
+		let b = unsafe { src[n] }
+		if b == 0u8 {
+			break
+		}
+		n += 1
+	}
+	if n == 0 || n >= MAC_DROP_MAX_PATH_BYTES {
+		return false
+	}
+	// SAFETY: Allocates unmanaged `n + 1` bytes on the C heap; freed in `MacDrainDroppedPaths`.
+	let dst = match unsafe { alloc.TryAlloc[U8](n + 1) } {
+		.Some(p) => p
+		.None => return false
+	}
+	// SAFETY: `src` has at least `n` bytes and `dst` has `n + 1` bytes.
+	unsafe {
+		mem.Copy(dst, src, n)
+		dst[n] = 0u8
+	}
+	MacDropLockAcquire()
+	// SAFETY: `st` is the process-lifetime C-heap `MacDropState` protected by `gMacDropSpin`.
+	let pushed = unsafe {
+		let cur = st[0].count
+		if cur < MAC_DROP_QUEUE_CAP {
+			st[0].paths[cur] = .Some(dst)
+			st[0].count = cur + 1
+			true
+		} else {
+			false
+		}
+	}
+	MacDropLockRelease()
+	if !pushed {
+		// SAFETY: Queue is full; immediately release the newly allocated buffer.
+		unsafe {
+			alloc.Free(dst)
+		}
+	}
+	pushed
+}
+
+@NoGC
+fun MacDropPushNSString(st: *MacDropState, nsStr: ?*ffi.CVoid) -> Bool {
+	let obj = match nsStr {
+		.Some(o) => o
+		.None => return false
+	}
+	// SAFETY: `st` is immutable for cached selectors/fn pointers after publication in `gMacDropState`.
+	let addr = unsafe { st[0].msgSendAddr }
+	let selUtf8 = match unsafe { st[0].selUtf8 } {
+		.Some(s) => s
+		.None => return false
+	}
+	if addr == 0usize {
+		return false
+	}
+	let msgUtf8 = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*U8]
+	// SAFETY: Invokes `-[NSString UTF8String]` on live Cocoa `NSString*`.
+	let cstr = unsafe { msgUtf8.Call(obj, selUtf8) }
+	MacDropPushCString(st, cstr)
+}
+
+@NoGC
+fun MacDropPushNSURL(st: *MacDropState, nsUrl: ?*ffi.CVoid) -> Bool {
+	let url = match nsUrl {
+		.Some(u) => u
+		.None => return false
+	}
+	// SAFETY: `st` cached selectors and `objc_msgSend` pointer remain valid for process lifetime.
+	let addr = unsafe { st[0].msgSendAddr }
+	let selIsFile = match unsafe { st[0].selIsFileUrl } {
+		.Some(s) => s
+		.None => return false
+	}
+	// SAFETY: `st` cached `path` selector remains valid for process lifetime.
+	let selPathOpt = unsafe { st[0].selPath }
+	let selPath = match selPathOpt {
+		.Some(s) => s
+		.None => return false
+	}
+	if addr == 0usize {
+		return false
+	}
+	let msgU8 = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> U8]
+	let msgObj = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]
+	// SAFETY: Invokes `-[NSURL isFileURL]` returning scalar `BOOL` (`U8 != 0u8`).
+	if unsafe { msgU8.Call(url, selIsFile) } == 0u8 {
+		return false
+	}
+	// SAFETY: Invokes `-[NSURL path]` returning autoreleased `NSString*`.
+	let pathObj = unsafe { msgObj.Call(url, selPath) }
+	MacDropPushNSString(st, pathObj)
+}
+
+@NoGC
+fun MacImpAppOpenURLs(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, app: ?*ffi.CVoid, urls: ?*ffi.CVoid) {
+	_ = selfObj
+	_ = cmd
+	_ = app
+	let arr = match urls {
+		.Some(a) => a
+		.None => return
+	}
+	let st = match gMacDropState.Load() {
+		.Some(p) => p
+		.None => return
+	}
+	// SAFETY: `st` cached selectors and `objc_msgSend` pointer remain valid for process lifetime.
+	let addr = unsafe { st[0].msgSendAddr }
+	let selCount = match unsafe { st[0].selCount } {
+		.Some(s) => s
+		.None => return
+	}
+	// SAFETY: `st` cached `objectAtIndex:` selector remains valid for process lifetime.
+	let selAtOpt = unsafe { st[0].selObjAtIndex }
+	let selAt = match selAtOpt {
+		.Some(s) => s
+		.None => return
+	}
+	if addr == 0usize {
+		return
+	}
+	let msgCount = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> U64]
+	let msgAt = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, U64) -> ?*ffi.CVoid]
+	// SAFETY: Invokes `-[NSArray count]` on live `NSArray<NSURL*>*`.
+	let n = unsafe { msgCount.Call(arr, selCount) }
+	var i: U64 = 0u64
+	for i < n && i < MAC_DROP_QUEUE_CAP as U64 {
+		// SAFETY: `i < count`, so `objectAtIndex:` returns a valid `NSURL*`.
+		let item = unsafe { msgAt.Call(arr, selAt, i) }
+		_ = MacDropPushNSURL(st, item)
+		i += 1u64
+	}
+}
+
+@NoGC
+fun MacImpAppOpenFiles(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, app: ?*ffi.CVoid, filenames: ?*ffi.CVoid) {
+	_ = selfObj
+	_ = cmd
+	let st = match gMacDropState.Load() {
+		.Some(p) => p
+		.None => return
+	}
+	// SAFETY: `st` cached selectors and `objc_msgSend` pointer remain valid for process lifetime.
+	let addr = unsafe { st[0].msgSendAddr }
+	if addr == 0usize {
+		return
+	}
+	if let .Some(arr) = filenames {
+		// SAFETY: `st` cached `NSArray` selectors remain valid for process lifetime.
+		let selCount = unsafe { st[0].selCount }
+		// SAFETY: `st` cached `NSArray` selectors remain valid for process lifetime.
+		let selAt = unsafe { st[0].selObjAtIndex }
+		if let .Some(sc) = selCount {
+			if let .Some(sa) = selAt {
+				let msgCount = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> U64]
+				let msgAt = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, U64) -> ?*ffi.CVoid]
+				// SAFETY: Invokes `-[NSArray count]` on live `NSArray<NSString*>*`.
+				let n = unsafe { msgCount.Call(arr, sc) }
+				var i: U64 = 0u64
+				for i < n && i < MAC_DROP_QUEUE_CAP as U64 {
+					// SAFETY: `i < count`, so `objectAtIndex:` returns a valid `NSString*`.
+					let item = unsafe { msgAt.Call(arr, sa, i) }
+					_ = MacDropPushNSString(st, item)
+					i += 1u64
+				}
+			}
+		}
+	}
+	if let .Some(a) = app {
+		// SAFETY: `st` cached selector remains valid for process lifetime.
+		if let .Some(selReply) = unsafe { st[0].selReplyOpen } {
+			let msgReply = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, U64) -> Unit]
+			// SAFETY: Notifies AppKit that `application:openFiles:` completed successfully.
+			unsafe {
+				msgReply.Call(a, selReply, NS_APP_REPLY_SUCCESS)
+			}
+		}
+	}
+}
+
+@NoGC
+fun MacImpAppOpenFile(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, app: ?*ffi.CVoid, filename: ?*ffi.CVoid) -> U8 {
+	_ = selfObj
+	_ = cmd
+	_ = app
+	if let .Some(st) = gMacDropState.Load() {
+		_ = MacDropPushNSString(st, filename)
+	}
+	1u8
+}
+
+@NoGC
+fun MacImpAppShouldReopen(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, app: ?*ffi.CVoid, hasVisible: U8) -> U8 {
+	_ = selfObj
+	_ = cmd
+	if hasVisible == 0u8 {
+		if let .Some(a) = app {
+			if let .Some(st) = gMacDropState.Load() {
+				// SAFETY: `st` cached selectors and `objc_msgSend` pointer remain valid for process lifetime.
+				let addr = unsafe { st[0].msgSendAddr }
+				if addr != 0usize {
+					// SAFETY: `st` cached selector remains valid for process lifetime.
+					if let .Some(selAct) = unsafe { st[0].selActivate } {
+						let msgAct = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, U8) -> Unit]
+						// SAFETY: Activates app on Dock reopen when no windows are visible.
+						unsafe {
+							msgAct.Call(a, selAct, 1u8)
+						}
+					}
+					// SAFETY: `st` cached selectors remain valid for process lifetime.
+					let selWins = unsafe { st[0].selWindows }
+					let selCount = unsafe { st[0].selCount }
+					let selAt = unsafe { st[0].selObjAtIndex }
+					let selMakeKey = unsafe { st[0].selMakeKey }
+					if let .Some(sw) = selWins {
+						if let .Some(sc) = selCount {
+							if let .Some(sa) = selAt {
+								if let .Some(smk) = selMakeKey {
+									let msgObj = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]
+									let msgCount = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> U64]
+									let msgAt = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, U64) -> ?*ffi.CVoid]
+									let msgVoid1 = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]
+									// SAFETY: Queries `[app windows]` and orders front existing window(s).
+									if let .Some(wins) = unsafe { msgObj.Call(a, sw) } {
+										// SAFETY: `wins` is a live `NSArray<NSWindow*>*`.
+										let n = unsafe { msgCount.Call(wins, sc) }
+										if n > 0u64 {
+											// SAFETY: Index `0 < n` yields a live `NSWindow*`.
+											if let .Some(w) = unsafe { msgAt.Call(wins, sa, 0u64) } {
+												// SAFETY: Orders front and makes the first window key.
+												unsafe {
+													msgVoid1.Call(w, smk, .None)
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	1u8
+}
+
+@NoGC
+fun MacImpDraggingEntered(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, sender: ?*ffi.CVoid) -> U64 {
+	_ = selfObj
+	_ = cmd
+	_ = sender
+	NS_DRAG_OP_COPY
+}
+
+@NoGC
+fun MacImpDraggingUpdated(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, sender: ?*ffi.CVoid) -> U64 {
+	_ = selfObj
+	_ = cmd
+	_ = sender
+	NS_DRAG_OP_COPY
+}
+
+@NoGC
+fun MacImpPrepareForDrag(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, sender: ?*ffi.CVoid) -> U8 {
+	_ = selfObj
+	_ = cmd
+	_ = sender
+	1u8
+}
+
+@NoGC
+fun MacImpPerformDrag(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, sender: ?*ffi.CVoid) -> U8 {
+	_ = selfObj
+	_ = cmd
+	let s = match sender {
+		.Some(v) => v
+		.None => return 1u8
+	}
+	let st = match gMacDropState.Load() {
+		.Some(p) => p
+		.None => return 1u8
+	}
+	// SAFETY: `st` cached fields remain valid for process lifetime after publication.
+	let addr = unsafe { st[0].msgSendAddr }
+	let selDragPb = match unsafe { st[0].selDragPb } {
+		.Some(x) => x
+		.None => return 1u8
+	}
+	// SAFETY: `st` cached `count` selector remains valid for process lifetime.
+	let selCountOpt = unsafe { st[0].selCount }
+	let selCount = match selCountOpt {
+		.Some(x) => x
+		.None => return 1u8
+	}
+	// SAFETY: `st` cached `objectAtIndex:` selector remains valid for process lifetime.
+	let selAtOpt = unsafe { st[0].selObjAtIndex }
+	let selAt = match selAtOpt {
+		.Some(x) => x
+		.None => return 1u8
+	}
+	if addr == 0usize {
+		return 1u8
+	}
+	let msgObj = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]
+	let msgObj1 = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]
+	let msgCount = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> U64]
+	let msgAt = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, U64) -> ?*ffi.CVoid]
+	// SAFETY: Invokes `-[id<NSDraggingInfo> draggingPasteboard]`.
+	let pb = match unsafe { msgObj.Call(s, selDragPb) } {
+		.Some(p) => p
+		.None => return 1u8
+	}
+	var pushedAny = false
+	// 1. Primary path: `propertyListForType:@"NSFilenamesPboardType"`.
+	// SAFETY: `st` cached selectors and retained `NSString*` remain valid for process lifetime.
+	let selProp = unsafe { st[0].selPropListForType }
+	let fnType = unsafe { st[0].nsFilenamesType }
+	if let .Some(sp) = selProp {
+		if let .Some(ft) = fnType {
+			// SAFETY: Invokes `-[NSPasteboard propertyListForType:]` with retained pasteboard type.
+			if let .Some(plist) = unsafe { msgObj1.Call(pb, sp, ft) } {
+				// SAFETY: `plist` is a live `NSArray<NSString*>*`.
+				let n = unsafe { msgCount.Call(plist, selCount) }
+				var i: U64 = 0u64
+				for i < n && i < MAC_DROP_QUEUE_CAP as U64 {
+					// SAFETY: `i < n` returns a valid `NSString*` path element.
+					let item = unsafe { msgAt.Call(plist, selAt, i) }
+					if MacDropPushNSString(st, item) {
+						pushedAny = true
+					}
+					i += 1u64
+				}
+			}
+		}
+	}
+	// 2. Fallback path: `[pb pasteboardItems]` -> `stringForType:@"public.file-url"` -> `+[NSURL URLWithString:]`.
+	if !pushedAny {
+		// SAFETY: `st` cached selectors/class/type remain valid for process lifetime.
+		let selItems = unsafe { st[0].selPbItems }
+		// SAFETY: `st` cached `stringForType:` selector remains valid for process lifetime.
+		let selStrFor = unsafe { st[0].selStrForType }
+		// SAFETY: `st` cached `URLWithString:` selector remains valid for process lifetime.
+		let selUrlWith = unsafe { st[0].selUrlWithStr }
+		// SAFETY: `st` cached `NSURL` class remains valid for process lifetime.
+		let urlCls = unsafe { st[0].nsUrlClass }
+		// SAFETY: `st` retained `public.file-url` `NSString*` remains valid for process lifetime.
+		let urlType = unsafe { st[0].nsFileUrlType }
+		if let .Some(si) = selItems {
+			if let .Some(ss) = selStrFor {
+				if let .Some(su) = selUrlWith {
+					if let .Some(uc) = urlCls {
+						if let .Some(ut) = urlType {
+							// SAFETY: Invokes `-[NSPasteboard pasteboardItems]`.
+							if let .Some(items) = unsafe { msgObj.Call(pb, si) } {
+								// SAFETY: `items` is a live `NSArray<NSPasteboardItem*>*`.
+								let n = unsafe { msgCount.Call(items, selCount) }
+								var i: U64 = 0u64
+								for i < n && i < MAC_DROP_QUEUE_CAP as U64 {
+									// SAFETY: `i < n` returns a live `NSPasteboardItem*`.
+									if let .Some(it) = unsafe { msgAt.Call(items, selAt, i) } {
+										// SAFETY: Reads `public.file-url` `NSString*` from live pasteboard item.
+										if let .Some(uStr) = unsafe { msgObj1.Call(it, ss, ut) } {
+											// SAFETY: Constructs autoreleased `NSURL*` from file URL string.
+											let nsUrl = unsafe { msgObj1.Call(uc, su, uStr) }
+											_ = MacDropPushNSURL(st, nsUrl)
+										}
+									}
+									i += 1u64
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	1u8
+}
