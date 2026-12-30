@@ -287,7 +287,18 @@ fun IsFinitePositiveScale(scale: F64) -> Bool {
 
 // --- C-String Stack/Fallback Helper ---
 
+@When(BuildTarget.HAS_THREADS)
 let gCStringFallbackLock: dynload.LoaderLock = dynload.LoaderLock.New()
+
+@When(BuildTarget.HAS_THREADS)
+fun WithCStringFallbackLock[R](op: () -> R) -> R {
+	gCStringFallbackLock.With(op)
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun WithCStringFallbackLock[R](op: () -> R) -> R {
+	op()
+}
 
 fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 	let n = s.Len()
@@ -303,7 +314,7 @@ fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With { =>
+	WithCStringFallbackLock { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
@@ -331,7 +342,7 @@ fun WithCStringI64(s: String, op: (*U8) -> I64) -> I64 {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With { =>
+	WithCStringFallbackLock { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {

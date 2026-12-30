@@ -1,0 +1,259 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// --- Layer 2: Adversarial config, bounds/overflow, event flood, fault injection ---
+
+@Test
+fun TestAdversarialConfigAndBounds(t: ^testing.Test) {
+	// Invalid dimensions
+	var badW = WindowConfig.Default()
+	badW.width = 0 as I32
+	match Window.OpenMock(badW) {
+		.Ok(_) => t.Fail("expected InvalidConfig for width=0")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+	badW.width = 16385 as I32
+	match Window.OpenMock(badW) {
+		.Ok(_) => t.Fail("expected InvalidConfig for width=16385")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+	badW.width = 640 as I32
+	badW.height = -1 as I32
+	match Window.OpenMock(badW) {
+		.Ok(_) => t.Fail("expected InvalidConfig for height=-1")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+
+	// Title NUL injection & length cap
+	var nulCfg = WindowConfig.Default()
+	let sb = StringBuilder.New()
+	sb.Append("ok")
+	sb.AppendByte(0u8)
+	sb.Append("evil")
+	nulCfg.title = sb.Build()
+	match Window.OpenMock(nulCfg) {
+		.Ok(_) => t.Fail("expected InvalidConfig for NUL title")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+	let longSb = StringBuilder.New()
+	var li = 0
+	for li < 1025 {
+		longSb.AppendByte(65u8)
+		li += 1
+	}
+	var longCfg = WindowConfig.Default()
+	longCfg.title = longSb.Build()
+	match Window.OpenMock(longCfg) {
+		.Ok(_) => t.Fail("expected InvalidConfig for title > 1024 bytes")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+
+	// Invalid OpenGL version & maxEventsPerPoll
+	var badGl = WindowConfig.Default()
+	badGl.enableGlContext = true
+	badGl.glMajor = 2 as I32
+	match Window.OpenMock(badGl) {
+		.Ok(_) => t.Fail("expected InvalidConfig for GL 2.x")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+	var badEv = WindowConfig.Default()
+	badEv.maxEventsPerPoll = 0
+	match Window.OpenMock(badEv) {
+		.Ok(_) => t.Fail("expected InvalidConfig for maxEventsPerPoll=0")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+	badEv.maxEventsPerPoll = 65537
+	match Window.OpenMock(badEv) {
+		.Ok(_) => t.Fail("expected InvalidConfig for maxEventsPerPoll=65537")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidConfig)
+	}
+
+	// Double-sided budget squeeze: exact maxPixelsBytes passes; +1 row fails.
+	var budgetCfg = WindowConfig.Default()
+	budgetCfg.maxPixelsBytes = 32
+	var win = match Window.OpenMock(budgetCfg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("OpenMock failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+	let exact: List[U8] = List[U8].WithCapacity(32)
+	var k = 0
+	for k < 32 {
+		exact.Push(128u8)
+		k += 1
+	}
+	match win.PresentRgba(exact.AsSlice(), 4 as I32, 2 as I32, 16 as I32) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact maxPixelsBytes should pass: " + e.ToString())
+	}
+	let over: List[U8] = List[U8].WithCapacity(48)
+	k = 0
+	for k < 48 {
+		over.Push(128u8)
+		k += 1
+	}
+	match win.PresentRgba(over.AsSlice(), 4 as I32, 3 as I32, 16 as I32) {
+		.Ok(_) => t.Fail("expected SurfaceBoundsExceeded for maxPixelsBytes + 1 row")
+		.Err(e) => ExpectErrKind(t, e.kind, .SurfaceBoundsExceeded)
+	}
+	// Overflow & invalid geometry/stride/length cases
+	match win.PresentRgba(exact.AsSlice(), 0 as I32, 2 as I32, 16 as I32) {
+		.Ok(_) => t.Fail("expected SurfaceBoundsExceeded for width=0")
+		.Err(e) => ExpectErrKind(t, e.kind, .SurfaceBoundsExceeded)
+	}
+	match win.PresentRgba(exact.AsSlice(), 4 as I32, -1 as I32, 16 as I32) {
+		.Ok(_) => t.Fail("expected SurfaceBoundsExceeded for height=-1")
+		.Err(e) => ExpectErrKind(t, e.kind, .SurfaceBoundsExceeded)
+	}
+	match win.PresentRgba(exact.AsSlice(), 4 as I32, 2 as I32, 15 as I32) {
+		.Ok(_) => t.Fail("expected SurfaceBoundsExceeded for stride < width*4")
+		.Err(e) => ExpectErrKind(t, e.kind, .SurfaceBoundsExceeded)
+	}
+	let shortSlice = exact.AsSlice()[0..31]
+	match win.PresentRgba(shortSlice, 4 as I32, 2 as I32, 16 as I32) {
+		.Ok(_) => t.Fail("expected SurfaceBoundsExceeded for short slice")
+		.Err(e) => ExpectErrKind(t, e.kind, .SurfaceBoundsExceeded)
+	}
+	match win.PresentRgba(exact.AsSlice(), 100000 as I32, 100000 as I32, 400000 as I32) {
+		.Ok(_) => t.Fail("expected SurfaceBoundsExceeded for 100000x100000 overflow")
+		.Err(e) => ExpectErrKind(t, e.kind, .SurfaceBoundsExceeded)
+	}
+}
+
+@Test
+fun TestAdversarialEventFloodAndFailInjection(t: ^testing.Test) {
+	var cfg = WindowConfig.Default()
+	cfg.maxEventsPerPoll = 16
+	var win = match Window.OpenMock(cfg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("OpenMock failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+	var i: I64 = 0
+	for i < 23 {
+		match win.InjectMockEvent(WindowEvent.TextInput{ codepoint: i as U32 }) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("inject failed: " + e.ToString())
+		}
+		i += 1
+	}
+	let drained = match win.PollEvents() {
+		.Ok(ev) => ev
+		.Err(e) => {
+			t.Fail("poll failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(drained.Len(), 17)
+	match drained[16] {
+		.EventsDropped{ count } => t.Equal(count, 7)
+		_ => t.Fail("expected trailing EventsDropped{7}")
+	}
+
+	// Fault injection
+	match win.SetMockFailNext("present", .PresentFailed) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetMockFailNext present failed: " + e.ToString())
+	}
+	let onePx: List[U8] = [1u8, 2u8, 3u8, 255u8]
+	match win.PresentRgba(onePx.AsSlice(), 1 as I32, 1 as I32, 4 as I32) {
+		.Ok(_) => t.Fail("expected injected PresentFailed")
+		.Err(e) => ExpectErrKind(t, e.kind, .PresentFailed)
+	}
+	match win.PresentRgba(onePx.AsSlice(), 1 as I32, 1 as I32, 4 as I32) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("fault should clear after one failure: " + e.ToString())
+	}
+	match win.SetMockFailNext("poll", .WindowCreateFailed) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetMockFailNext poll failed: " + e.ToString())
+	}
+	match win.PollEvents() {
+		.Ok(_) => t.Fail("expected injected WindowCreateFailed")
+		.Err(e) => ExpectErrKind(t, e.kind, .WindowCreateFailed)
+	}
+	match win.SetMockFailNext("unknown", .PresentFailed) {
+		.Ok(_) => t.Fail("expected InvalidArgument for unknown op")
+		.Err(e) => ExpectErrKind(t, e.kind, .InvalidArgument)
+	}
+
+	// Invalid scale factors (including NaN / Inf)
+	let badScales: List[F64] = [0.0, -1.0, 17.0, 0.0 / 0.0, 1.0 / 0.0]
+	for s in badScales {
+		match win.SetMockScaleFactor(s) {
+			.Ok(_) => t.Fail("expected InvalidArgument for invalid scale")
+			.Err(e) => ExpectErrKind(t, e.kind, .InvalidArgument)
+		}
+	}
+}
+
+// --- Layer 3: 1000-frame present stress & conversion check ---
+
+@Test
+fun TestStressMockPresent1000Frames(t: ^testing.Test) {
+	let w = 320 as I32
+	let h = 240 as I32
+	let stride = w * 4 as I32
+	let bytes = stride as I64 * h as I64
+	let frame: List[U8] = List[U8].WithCapacity(bytes)
+	var i: I64 = 0
+	for i < bytes {
+		frame.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	var bgra: List[U8] = []
+	var cfg = WindowConfig.Default()
+	cfg.width = w
+	cfg.height = h
+	var win = match Window.OpenMock(cfg) {
+		.Ok(ow) => ow
+		.Err(e) => {
+			t.Fail("OpenMock failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+	let src = frame.AsSlice()
+	var f = 0
+	for f < 1000 {
+		match ConvertRgbaToBgraInto(src, w, h, stride, var bgra) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("convert failed: " + e.ToString())
+		}
+		match win.PresentRgba(src, w, h, stride) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("present failed: " + e.ToString())
+		}
+		f += 1
+	}
+	t.Equal(win.MockPresentCount(), 1000)
+	// Byte 0 of frame is 0, byte 2 is 2 => BGRA swaps them.
+	t.Equal(bgra[0], 2u8)
+	t.Equal(bgra[1], 1u8)
+	t.Equal(bgra[2], 0u8)
+	t.Equal(bgra[3], 3u8)
+}
+
+@Test
+fun TestWindowErrorFormatting(t: ^testing.Test) {
+	let e1 = WindowError.New(.InvalidConfig, "bad dim")
+	t.Equal(e1.ToString(), "invalid config: bad dim")
+	let e2 = WindowError.WithCode(.WindowCreateFailed, 5 as I32, "denied")
+	t.Equal(e2.ToString(), "window create failed (code=5): denied")
+	let e3 = WindowError.New(.Closed, "")
+	t.Equal(e3.ToString(), "window closed")
+	t.Assert(!NativeSurfaceHandle.Empty().IsValid())
+}
