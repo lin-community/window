@@ -8,6 +8,42 @@
 import core.ffi
 import std.ffi as sffi
 
+fun WinUtf16ToUtf8(units: Slice[U16]) -> String {
+	let out: List[U8] = List[U8].WithCapacity(units.Len() * 2)
+	let n = units.Len()
+	var i: I64 = 0
+	for i < n {
+		let u0 = units[i] as U32
+		var cp: U32 = u0
+		if u0 >= 0xD800u32 && u0 <= 0xDBFFu32 && i + 1 < n {
+			let u1 = units[i + 1] as U32
+			if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+				cp = 0x10000u32 + (((u0 - 0xD800u32) << 10) | u1 - 0xDC00u32)
+				i += 1
+			}
+		}
+		if cp == 0u32 {
+			break
+		} else if cp < 0x80u32 {
+			out.Push(cp as U8)
+		} else if cp < 0x800u32 {
+			out.Push((0xC0u32 | (cp >> 6)) as U8)
+			out.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+		} else if cp < 0x10000u32 {
+			out.Push((0xE0u32 | (cp >> 12)) as U8)
+			out.Push((0x80u32 | ((cp >> 6) & 0x3Fu32)) as U8)
+			out.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+		} else {
+			out.Push((0xF0u32 | (cp >> 18)) as U8)
+			out.Push((0x80u32 | ((cp >> 12) & 0x3Fu32)) as U8)
+			out.Push((0x80u32 | ((cp >> 6) & 0x3Fu32)) as U8)
+			out.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+		}
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
 fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[WindowEvent]) -> Unit ! WindowError {
 	let api = b.api
 	let peekFn = api.peekMessageA.AsFunc[(*WinMsg, ?*ffi.CVoid, U32, U32, U32) -> I32]()
@@ -85,25 +121,45 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 			let dpi = (wp & 0xFFFFu64) as F64
 			if dpi > 0.0 {
 				let s = dpi / 96.0
-				b.scale = s
-				mapped = .Some(WindowEvent.ScaleFactorChanged{ scale: s })
+				if IsFinitePositiveScale(s) && s != b.scale {
+					b.scale = s
+					mapped = .Some(WindowEvent.ScaleFactorChanged{ scale: s })
+				}
 			}
 		} else if m == WM_DROPFILES {
-			if let .Some(querySym) = api.dragQueryFileA {
+			if let .Some(querySym) = api.dragQueryFileW {
 				if let .Some(finSym) = api.dragFinish {
 					let hDrop = wp as USize as *ffi.CVoid
-					let queryFn = querySym.AsFunc[(*ffi.CVoid, U32, ?*U8, U32) -> U32]()
+					let queryFn = querySym.AsFunc[(*ffi.CVoid, U32, ?*U16, U32) -> U32]()
 					let finFn = finSym.AsFunc[(*ffi.CVoid) -> Unit]()
 					// SAFETY: `hDrop` is the valid `HDROP` handle delivered by `WM_DROPFILES`; index `0xFFFFFFFF` queries count.
 					let fileCount = unsafe { queryFn.Call(hDrop, 0xFFFFFFFFu32, .None, 0u32) }
 					let paths: List[String] = []
 					var fi: U32 = 0u32
 					for fi < fileCount && fi < 256u32 {
-						let pathBuf: Array[U8, 512] = Array.Zero()
-						// SAFETY: `pathBuf` is a 512-byte stack buffer; `511u32` leaves space for trailing NUL.
-						let n = unsafe { queryFn.Call(hDrop, fi, .Some(pathBuf.AsPtr()), 511u32) }
-						if n > 0u32 && n < 512u32 {
-							paths.Push(String.FromBytes(pathBuf.AsSlice()[0..n as I64]))
+						// SAFETY: Passing NULL buffer queries required UTF-16 code unit count (excluding NUL).
+						let needed = unsafe { queryFn.Call(hDrop, fi, .None, 0u32) }
+						if needed > 0u32 && needed <= 32767u32 {
+							let capUnits = needed as I64 + 1
+							let wideBuf = List[U16].WithCapacity(capUnits)
+							var wi: I64 = 0
+							for wi < capUnits {
+								wideBuf.Push(0u16)
+								wi += 1
+							}
+							var got: U32 = 0u32
+							fixed (wideBuf) {
+								// SAFETY: `wideBuf` is pinned with `needed + 1` UTF-16 code units for `DragQueryFileW`.
+								got = unsafe {
+									queryFn.Call(hDrop, fi, .Some(wideBuf.AsPtr()), needed + 1u32)
+								}
+							}
+							if got > 0u32 && got <= needed {
+								let path = WinUtf16ToUtf8(wideBuf.AsSlice()[0..got as I64])
+								if path.Len() > 0 {
+									paths.Push(path)
+								}
+							}
 						}
 						fi += 1u32
 					}
@@ -167,6 +223,20 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 		unsafe {
 			_ = transFn.Call(&msg)
 			_ = dispFn.Call(&msg)
+		}
+	}
+	let pendingDpi = gWinPendingDpi.Load()
+	if pendingDpi > 0u32 {
+		gWinPendingDpi.Store(0u32)
+		let s = pendingDpi as F64 / 96.0
+		if IsFinitePositiveScale(s) && s != b.scale {
+			b.scale = s
+			if count < maxEvents {
+				out.Push(WindowEvent.ScaleFactorChanged{ scale: s })
+				count += 1
+			} else {
+				dropped += 1
+			}
 		}
 	}
 	if gWinCloseRequested.Load() {

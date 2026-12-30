@@ -51,6 +51,8 @@ struct MacWindowApi {
 	objcAllocateClassPair: dynload.DynSymbol
 	objcRegisterClassPair: dynload.DynSymbol
 	classAddMethod: dynload.DynSymbol
+	objcGetProtocol: ?dynload.DynSymbol
+	classAddProtocol: ?dynload.DynSymbol
 	cgColorSpaceCreateDeviceRGB: dynload.DynSymbol
 	cgColorSpaceRelease: dynload.DynSymbol
 	cgDataProviderCreateWithData: dynload.DynSymbol
@@ -125,6 +127,14 @@ fun ResolveMacWindowApi(handle: dynload.DynHandle, path: String) -> MacWindowApi
 	let allocPairSym = try dynload.Sym(handle, "objc_allocateClassPair")
 	let regPairSym = try dynload.Sym(handle, "objc_registerClassPair")
 	let addMethodSym = try dynload.Sym(handle, "class_addMethod")
+	let getProtoSym: ?dynload.DynSymbol = match dynload.Sym(handle, "objc_getProtocol") {
+		.Ok(sym) => .Some(sym)
+		.Err(_) => .None
+	}
+	let addProtoSym: ?dynload.DynSymbol = match dynload.Sym(handle, "class_addProtocol") {
+		.Ok(sym) => .Some(sym)
+		.Err(_) => .None
+	}
 	// Keep system frameworks mapped for process lifetime via intentional retention (no premature dlclose).
 	_ = try dynload.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
 	let cg = try dynload.Open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
@@ -143,6 +153,8 @@ fun ResolveMacWindowApi(handle: dynload.DynHandle, path: String) -> MacWindowApi
 		objcAllocateClassPair: allocPairSym
 		objcRegisterClassPair: regPairSym
 		classAddMethod: addMethodSym
+		objcGetProtocol: getProtoSym
+		classAddProtocol: addProtoSym
 		cgColorSpaceCreateDeviceRGB: csCreate
 		cgColorSpaceRelease: csRelease
 		cgDataProviderCreateWithData: dpCreate
@@ -482,19 +494,17 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		// SAFETY: Queries `[window contentView]`.
 		contentView = unsafe { msg0.Call(win, selCv) }
 	}
+	let scale = MacQueryScale(api, .Some(win))
 	var layer: ?*ffi.CVoid = .None
 	if let .Some(cv) = contentView {
-		if let .Some(selWants) = MacSel(api, "setWantsLayer:") {
-			// SAFETY: Enables layer-backing for `CGImage` software presentation.
-			unsafe {
-				msgVoidU8.Call(cv, selWants, 1u8)
-			}
-		}
-		if let .Some(selLayer) = MacSel(api, "layer") {
-			// SAFETY: Retrieves `CALayer*` owned by `contentView`.
-			layer = unsafe { msg0.Call(cv, selLayer) }
+		layer = MacAttachSurfaceLayer(api, cv, scale, cfg.preferGpuSurface)
+		if let .Some(selFirstResp) = MacSel(api, "makeFirstResponder:") {
+			let msgBool1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> U8]()
+			// SAFETY: Makes `LinWindowDropView` the window first responder so `NSTextInputClient` activates.
+			_ = unsafe { msgBool1.Call(win, selFirstResp, .Some(cv)) }
 		}
 	}
+	MacImeUpdateViewHeight(cfg.height)
 	var glCtx: ?*ffi.CVoid = .None
 	if cfg.enableGlContext {
 		if let .Some(cv) = contentView {
@@ -508,10 +518,6 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	let csCreateFn = api.cgColorSpaceCreateDeviceRGB.AsFunc[() -> ?*ffi.CVoid]()
 	// SAFETY: Creates retained RGB color space released in `PlatformCloseWindow`.
 	let colorSpace = unsafe { csCreateFn.Call() }
-	let scale = MacQueryScale(api, .Some(win))
-	if let .Some(l) = layer {
-		MacSetLayerScale(api, l, scale)
-	}
 	if let .Some(selCenter) = MacSel(api, "center") {
 		// SAFETY: Centers window on screen.
 		unsafe {

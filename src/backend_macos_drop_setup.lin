@@ -187,7 +187,8 @@ fun MacEnsureDropViewClass(api: MacWindowApi) -> ?*ffi.CVoid {
 		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> U8].Of(MacImpPerformDrag).Addr(),
 		"B@:@",
 	)
-	// SAFETY: Registers `LinWindowDropView` once after adding all dragging-destination IMPs.
+	MacRegisterImeMethods(api, cls)
+	// SAFETY: Registers `LinWindowDropView` once after adding dragging-destination & `NSTextInputClient` IMPs.
 	unsafe {
 		regPair.Call(cls)
 	}
@@ -234,6 +235,7 @@ fun MacCreateDropView(api: MacWindowApi, width: F64, height: F64) -> ?*ffi.CVoid
 		.Some(p) => p
 		.None => return .None
 	}
+	_ = MacEnsureImeState(api)
 	let viewCls = match MacEnsureDropViewClass(api) {
 		.Some(c) => c
 		.None => return .None

@@ -1,0 +1,351 @@
+//! Linux X11 XDND drag-and-drop (`XdndAware`/`XdndEnter`/`XdndPosition`/`XdndDrop`, `text/uri-list`)
+//! and `Xft.dpi` HiDPI scale query helpers.
+
+@file:When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS && BuildTarget.IS_UNIX)
+
+import core.ffi
+import std.ffi as sffi
+
+const X11_XA_ATOM: U64 = 4u64
+const X11_PROP_MODE_REPLACE: I32 = 0 as I32
+const X11_XDND_VERSION: U64 = 5u64
+const X11_XDND_MAX_PROP_WORDS: I64 = 65536
+
+fun X11Intern(api: X11Api, display: *ffi.CVoid, name: String) -> U64 {
+	let internAtom = api.xInternAtom.AsFunc[(*ffi.CVoid, *U8, I32) -> U64]()
+	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name valid for synchronous `XInternAtom`.
+	WithCStringI64(name) { cname =>
+		unsafe {
+			internAtom.Call(display, cname, 0 as I32) as I64
+		}
+	} as U64
+}
+
+fun X11RegisterXdndAware(api: X11Api, display: *ffi.CVoid, winId: U64, xdndAwareAtom: U64) {
+	if xdndAwareAtom == 0u64 {
+		return
+	}
+	let chPropSym = match api.xChangeProperty {
+		.Some(s) => s
+		.None => return
+	}
+	let chProp = chPropSym.AsFunc[(*ffi.CVoid, U64, U64, U64, I32, I32, *U8, I32) -> I32]()
+	let ver: Array[U64, 1] = [X11_XDND_VERSION]
+	// SAFETY: On 64-bit Xlib, format 32 expects an array of `unsigned long` (`U64`); `ver` lives for this call.
+	_ = unsafe {
+		chProp.Call(
+			display,
+			winId,
+			xdndAwareAtom,
+			X11_XA_ATOM,
+			32 as I32,
+			X11_PROP_MODE_REPLACE,
+			ver.AsPtr() as *U8,
+			1 as I32,
+		)
+	}
+}
+
+fun X11HexNibble(b: U8) -> I32 {
+	if b >= 0x30u8 && b <= 0x39u8 {
+		return (b - 0x30u8) as I32
+	}
+	if b >= 0x41u8 && b <= 0x46u8 {
+		return (b - 0x41u8 + 10u8) as I32
+	}
+	if b >= 0x61u8 && b <= 0x66u8 {
+		return (b - 0x61u8 + 10u8) as I32
+	}
+	-1 as I32
+}
+
+fun X11PercentDecodeUriPath(s: String) -> String {
+	let n = s.Len()
+	let out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == 0x25u8 && i + 2 < n {
+			let hi = X11HexNibble(s.ByteAt(i + 1))
+			let lo = X11HexNibble(s.ByteAt(i + 2))
+			if hi >= 0 as I32 && lo >= 0 as I32 {
+				let dec = ((hi << 4) | lo) as U8
+				if dec != 0u8 {
+					out.Push(dec)
+				}
+				i += 3
+				continue
+			}
+		}
+		if b != 0u8 {
+			out.Push(b)
+		}
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun X11DecodeUriList(raw: String) -> List[String] {
+	let paths: List[String] = []
+	let n = raw.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		let isNl = !atEnd && raw.ByteAt(i) == 0x0Au8
+		if atEnd || isNl {
+			var end = i
+			if end > start && raw.ByteAt(end - 1) == 0x0Du8 {
+				end -= 1
+			}
+			if end > start {
+				let line = raw.Slice(start, end)
+				if line.ByteAt(0) != 0x23u8 && line.StartsWith("file://") {
+					var rest = line.Slice(7, line.Len())
+					if rest.StartsWith("localhost/") {
+						rest = rest.Slice(9, rest.Len())
+					}
+					if rest.Len() > 0 && rest.ByteAt(0) == 0x2Fu8 {
+						let decoded = X11PercentDecodeUriPath(rest)
+						if decoded.Len() > 0 {
+							paths.Push(decoded)
+						}
+					}
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	paths
+}
+
+fun X11SendClientMessage(api: X11Api, display: *ffi.CVoid, targetWin: U64, msg: X11EventBuf) {
+	if targetWin == 0u64 {
+		return
+	}
+	let sendSym = match api.xSendEvent {
+		.Some(s) => s
+		.None => return
+	}
+	let sendFn = sendSym.AsFunc[(*ffi.CVoid, U64, I32, I64, *X11EventBuf) -> I32]()
+	let flushFn = api.xFlush.AsFunc[(*ffi.CVoid) -> I32]()
+	var ev = msg
+	// SAFETY: `&ev` points to a 192-byte stack `X11EventBuf` matching 64-bit `XEvent` for `XSendEvent`.
+	_ = unsafe { sendFn.Call(display, targetWin, 0 as I32, 0, &ev) }
+	// SAFETY: Flushes outgoing XDND reply message on live `display`.
+	_ = unsafe { flushFn.Call(display) }
+}
+
+fun X11HandleXdndClientMessage(var b: X11Backend, display: *ffi.CVoid, ev: X11EventBuf) -> Bool {
+	let msgType = ev.words[5] as U64
+	if msgType == 0u64 {
+		return false
+	}
+	if msgType == b.xdndEnterAtom && b.xdndEnterAtom != 0u64 {
+		b.xdndSourceWin = ev.words[7] as U64
+		b.xdndVersion = ((ev.words[8] as U64) >> 24) & 0xFFu64
+		return true
+	}
+	if msgType == b.xdndPositionAtom && b.xdndPositionAtom != 0u64 {
+		let srcWin = ev.words[7] as U64
+		b.xdndSourceWin = srcWin
+		if b.xdndStatusAtom != 0u64 {
+			var reply = X11EventBuf{ words: Array.Zero() }
+			reply.words[0] = X11_EV_CLIENT_MESSAGE as I64
+			reply.words[3] = display as USize as I64
+			reply.words[4] = srcWin as I64
+			reply.words[5] = b.xdndStatusAtom as I64
+			reply.words[6] = 32
+			reply.words[7] = b.windowId as I64
+			reply.words[8] = 1
+			reply.words[11] = b.xdndActionCopyAtom as I64
+			X11SendClientMessage(b.api, display, srcWin, reply)
+		}
+		return true
+	}
+	if msgType == b.xdndDropAtom && b.xdndDropAtom != 0u64 {
+		let srcWin = ev.words[7] as U64
+		let dropTime = ev.words[9] as U64
+		b.xdndSourceWin = srcWin
+		if let .Some(convSym) = b.api.xConvertSelection {
+			if b.xdndSelectionAtom != 0u64 && b.xdndUriListAtom != 0u64 && b.xdndPropertyAtom != 0u64 {
+				let convFn = convSym.AsFunc[(*ffi.CVoid, U64, U64, U64, U64, U64) -> I32]()
+				let flushFn = b.api.xFlush.AsFunc[(*ffi.CVoid) -> I32]()
+				// SAFETY: Requests `XdndSelection` converted as `text/uri-list` into `LIN_XDND_DATA`.
+				_ = unsafe {
+					convFn.Call(
+						display,
+						b.xdndSelectionAtom,
+						b.xdndUriListAtom,
+						b.xdndPropertyAtom,
+						b.windowId,
+						dropTime,
+					)
+				}
+				// SAFETY: Flushes `XConvertSelection` request on live `display`.
+				_ = unsafe { flushFn.Call(display) }
+			}
+		}
+		return true
+	}
+	false
+}
+
+fun X11HandleXdndSelectionNotify(var b: X11Backend, display: *ffi.CVoid, ev: X11EventBuf) -> ?WindowEvent {
+	let selection = ev.words[5] as U64
+	let propAtom = ev.words[7] as U64
+	if selection != b.xdndSelectionAtom || b.xdndSelectionAtom == 0u64 {
+		return .None
+	}
+	var paths: List[String] = []
+	if propAtom != 0u64 {
+		if let .Some(getPropSym) = b.api.xGetWindowProperty {
+			let getPropFn = getPropSym.AsFunc[(*ffi.CVoid, U64, U64, I64, I64, I32, U64, *U64, *I32, *U64, *U64, *?*U8) -> I32]()
+			var actualType: U64 = 0u64
+			var actualFmt: I32 = 0 as I32
+			var nitems: U64 = 0u64
+			var bytesAfter: U64 = 0u64
+			var propPtr: ?*U8 = .None
+			// SAFETY: Reads and deletes the `text/uri-list` property written by the XDND source into stack out-params.
+			let rc = unsafe {
+				getPropFn.Call(
+					display,
+					b.windowId,
+					propAtom,
+					0,
+					X11_XDND_MAX_PROP_WORDS,
+					1 as I32,
+					0u64,
+					&actualType,
+					&actualFmt,
+					&nitems,
+					&bytesAfter,
+					&propPtr,
+				)
+			}
+			if let .Some(rawPtr) = propPtr {
+				if rc == 0 as I32 && actualFmt == 8 as I32 && nitems > 0u64 && nitems <= 262144u64 {
+					let byteLen = nitems as I64
+					let buf: List[U8] = List[U8].WithCapacity(byteLen)
+					var i: I64 = 0
+					for i < byteLen {
+						// SAFETY: `rawPtr` holds at least `nitems` bytes returned by `XGetWindowProperty` with format 8.
+						buf.Push(unsafe { rawPtr[i] })
+						i += 1
+					}
+					paths = X11DecodeUriList(String.FromBytes(buf.AsSlice()))
+				}
+				if let .Some(freeSym) = b.api.xFree {
+					let freeFn = freeSym.AsFunc[(*ffi.CVoid) -> I32]()
+					// SAFETY: Frees Xlib-allocated property buffer returned by `XGetWindowProperty`.
+					_ = unsafe { freeFn.Call(rawPtr as *ffi.CVoid) }
+				}
+			}
+		}
+	}
+	if b.xdndSourceWin != 0u64 && b.xdndFinishedAtom != 0u64 {
+		var reply = X11EventBuf{ words: Array.Zero() }
+		reply.words[0] = X11_EV_CLIENT_MESSAGE as I64
+		reply.words[3] = display as USize as I64
+		reply.words[4] = b.xdndSourceWin as I64
+		reply.words[5] = b.xdndFinishedAtom as I64
+		reply.words[6] = 32
+		reply.words[7] = b.windowId as I64
+		reply.words[8] = if paths.Len() > 0 { 1 } else { 0 }
+		reply.words[9] = b.xdndActionCopyAtom as I64
+		X11SendClientMessage(b.api, display, b.xdndSourceWin, reply)
+		b.xdndSourceWin = 0u64
+	}
+	if paths.Len() > 0 {
+		return .Some(WindowEvent.FileDrop{ paths: paths })
+	}
+	.None
+}
+
+fun X11ParsePositiveFloat(s: String) -> F64 {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n && (s.ByteAt(i) == 0x20u8 || s.ByteAt(i) == 0x09u8) {
+		i += 1
+	}
+	var intPart: F64 = 0.0
+	var sawDigit = false
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= 0x30u8 && b <= 0x39u8 {
+			intPart = intPart * 10.0 + (b - 0x30u8) as F64
+			sawDigit = true
+			i += 1
+		} else {
+			break
+		}
+	}
+	var fracPart: F64 = 0.0
+	var fracDiv: F64 = 1.0
+	if i < n && s.ByteAt(i) == 0x2Eu8 {
+		i += 1
+		for i < n {
+			let b = s.ByteAt(i)
+			if b >= 0x30u8 && b <= 0x39u8 {
+				fracPart = fracPart * 10.0 + (b - 0x30u8) as F64
+				fracDiv *= 10.0
+				sawDigit = true
+				i += 1
+			} else {
+				break
+			}
+		}
+	}
+	if !sawDigit {
+		return 0.0
+	}
+	intPart + fracPart / fracDiv
+}
+
+fun X11ParseXftDpiScale(resStr: String) -> F64 {
+	let n = resStr.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		let isNl = !atEnd && resStr.ByteAt(i) == 0x0Au8
+		if atEnd || isNl {
+			var end = i
+			if end > start && resStr.ByteAt(end - 1) == 0x0Du8 {
+				end -= 1
+			}
+			if end > start {
+				let line = resStr.Slice(start, end)
+				if line.StartsWith("Xft.dpi:") {
+					let dpi = X11ParsePositiveFloat(line.Slice(8, line.Len()))
+					if dpi > 0.0 {
+						let scale = dpi / 96.0
+						if IsFinitePositiveScale(scale) {
+							return scale
+						}
+					}
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	1.0
+}
+
+fun X11QueryScale(api: X11Api, display: *ffi.CVoid) -> F64 {
+	let rmSym = match api.xResourceManagerString {
+		.Some(s) => s
+		.None => return 1.0
+	}
+	let rmFn = rmSym.AsFunc[(*ffi.CVoid) -> ?*U8]()
+	// SAFETY: `XResourceManagerString` returns a display-owned NUL-terminated resource string (or NULL).
+	let ptr = match unsafe { rmFn.Call(display) } {
+		.Some(p) => p
+		.None => return 1.0
+	}
+	// SAFETY: `ptr` is valid NUL-terminated UTF-8/ASCII owned by `display` for the lifetime of the connection.
+	let resStr = unsafe { sffi.StringFromC(ptr) }
+	X11ParseXftDpiScale(resStr)
+}

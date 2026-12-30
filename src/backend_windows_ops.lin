@@ -183,6 +183,7 @@ fun WinCreateGlContext(api: Win32Api, hdc: *ffi.CVoid, cfg: WindowConfig) -> ?*f
 fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	let api = try LoadWin32Api()
 	gWinCloseRequested.Store(false)
+	gWinPendingDpi.Store(0u32)
 	let getModFn = api.getModuleHandleA.AsFunc[(?*U8) -> ?*ffi.CVoid]()
 	// SAFETY: Passing null returns the current process `HINSTANCE`.
 	let hInst = unsafe { getModFn.Call(.None) }

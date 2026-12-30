@@ -1,0 +1,392 @@
+//! macOS Cocoa `NSTextInputClient` initialization, dynamic method registration,
+//! `interpretKeyEvents:` routing, cursor rect update, and `PollEvents` drain.
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.alloc
+import core.ffi
+import dynload
+import std.ffi as sffi
+
+let gMacImeInitLock: dynload.LoaderLock = dynload.LoaderLock.New()
+
+@NoGC
+fun MacImeUtf16ToUtf8Offset(src: *U8, utf8Len: I64, utf16Target: U64) -> I64 {
+	var i: I64 = 0
+	var u16Pos: U64 = 0u64
+	for i < utf8Len && u16Pos < utf16Target {
+		// SAFETY: `i < utf8Len`, within the NUL-terminated UTF-8 buffer `src`.
+		let b0 = unsafe { src[i] }
+		if b0 < 0x80u8 {
+			i += 1
+			u16Pos += 1u64
+		} else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < utf8Len {
+			i += 2
+			u16Pos += 1u64
+		} else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < utf8Len {
+			i += 3
+			u16Pos += 1u64
+		} else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < utf8Len {
+			i += 4
+			u16Pos += 2u64
+		} else {
+			i += 1
+			u16Pos += 1u64
+		}
+	}
+	i
+}
+
+@When(BuildTarget.ARCH == .AArch64)
+@NoGC
+fun MacImeQueryRect(st: *MacImeState, target: *ffi.CVoid, sel: *ffi.CVoid) -> MacRect {
+	// SAFETY: `st` cached `objc_msgSend` address remains valid for process lifetime.
+	let addr = unsafe { st[0].msgSendAddr }
+	if addr == 0usize {
+		return MacRect{
+			x: 0.0
+			y: 0.0
+			w: 0.0
+			h: 0.0
+		}
+	}
+	let msgRect = addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> MacRect]
+	// SAFETY: On ARM64 DarwinPCS, 4-double `NSRect` HFA is returned in `d0..d3` via `objc_msgSend`.
+	unsafe {
+		msgRect.Call(target, sel)
+	}
+}
+
+@When(BuildTarget.ARCH != .AArch64)
+@NoGC
+fun MacImeQueryRect(st: *MacImeState, target: *ffi.CVoid, sel: *ffi.CVoid) -> MacRect {
+	// SAFETY: `st` cached `objc_msgSend_stret` address remains valid for process lifetime.
+	let stretAddr = unsafe { st[0].msgSendStretAddr }
+	if stretAddr == 0usize {
+		return MacRect{
+			x: 0.0
+			y: 0.0
+			w: 0.0
+			h: 0.0
+		}
+	}
+	let msgStret = stretAddr as ffi.CFunc[(*MacRect, *ffi.CVoid, *ffi.CVoid) -> Unit]
+	var out = MacRect{
+		x: 0.0
+		y: 0.0
+		w: 0.0
+		h: 0.0
+	}
+	// SAFETY: On x86_64 SysV ABI, 32-byte `NSRect` returns via `objc_msgSend_stret` into stack `out`.
+	unsafe {
+		msgStret.Call(&out, target, sel)
+	}
+	out
+}
+
+fun MacEnsureImeState(api: MacWindowApi) -> ?*MacImeState {
+	if let .Some(existing) = gMacImeState.Load() {
+		return .Some(existing)
+	}
+	gMacImeInitLock.Acquire()
+	defer {
+		gMacImeInitLock.Release()
+	}
+	if let .Some(existing) = gMacImeState.Load() {
+		return .Some(existing)
+	}
+	// SAFETY: Allocates one zeroed process-lifetime C-heap `MacImeState` accessible from `@NoGC` IMPs.
+	let st = match unsafe { alloc.TryAlloc[MacImeState](1) } {
+		.Some(p) => p
+		.None => return .None
+	}
+	let msgAddr = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]().Addr()
+	let stretAddr = match api.objcMsgSendStret {
+		.Some(sym) => sym.AsFunc[(*MacRect, *ffi.CVoid, *ffi.CVoid) -> Unit]().Addr()
+		.None => 0usize
+	}
+	var emptyArr: ?*ffi.CVoid = .None
+	if let .Some(arrCls) = MacClass(api, "NSArray") {
+		if let .Some(selNew) = MacSel(api, "new") {
+			let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+			// SAFETY: Allocates one retained empty `NSArray` kept for process lifetime.
+			emptyArr = unsafe { msg0.Call(arrCls, selNew) }
+		}
+	}
+	// SAFETY: Exclusive initialization of freshly allocated `MacImeState` before atomic publication.
+	unsafe {
+		st[0] = MacImeState{
+			msgSendAddr: msgAddr
+			msgSendStretAddr: stretAddr
+			nsAttrStrClass: MacClass(api, "NSAttributedString")
+			emptyArray: emptyArr
+			selIsKindOfClass: MacSel(api, "isKindOfClass:")
+			selString: MacSel(api, "string")
+			selUtf8: MacSel(api, "UTF8String")
+			selLength: MacSel(api, "length")
+			selWindow: MacSel(api, "window")
+			selFrame: MacSel(api, "frame")
+			selBounds: MacSel(api, "bounds")
+			markedLen: 0u64
+			selectedLoc: 0u64
+			selectedLen: 0u64
+			imeX: 0.0
+			imeY: 0.0
+			imeW: 1.0
+			imeH: 20.0
+			viewHeight: 0.0
+			handledKey: 0u8
+			count: 0
+			entries: Array.Zero()
+		}
+	}
+	gMacImeState.Store(.Some(st))
+	.Some(st)
+}
+
+fun MacRegisterImeMethods(api: MacWindowApi, cls: *ffi.CVoid) {
+	if let .Some(getProtoSym) = api.objcGetProtocol {
+		if let .Some(addProtoSym) = api.classAddProtocol {
+			let getProto = getProtoSym.AsFunc[(*U8) -> ?*ffi.CVoid]()
+			let addProto = addProtoSym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U8]()
+			// SAFETY: Resolves `NSTextInputClient` ObjC protocol and registers conformance on `cls`.
+			if let .Some(proto) = WithCStringPtr("NSTextInputClient", c => unsafe { getProto.Call(c) }) {
+				// SAFETY: `cls` is an unregistered ObjC class pair and `proto` is a valid `Protocol*`.
+				_ = unsafe { addProto.Call(cls, proto) }
+			}
+		}
+	}
+	MacAddObjcMethod(
+		api,
+		cls,
+		"acceptsFirstResponder",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> U8].Of(MacImpAcceptsFirstResponder).Addr(),
+		"B@:",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"doCommandBySelector:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> Unit]
+			.Of(MacImpDoCommandBySelector)
+			.Addr(),
+		"v@::",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"hasMarkedText",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> U8].Of(MacImpHasMarkedText).Addr(),
+		"B@:",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"markedRange",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> MacRange].Of(MacImpMarkedRange).Addr(),
+		"{_NSRange=QQ}@:",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"selectedRange",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> MacRange].Of(MacImpSelectedRange).Addr(),
+		"{_NSRange=QQ}@:",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"setMarkedText:selectedRange:replacementRange:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, MacRange, MacRange) -> Unit]
+			.Of(MacImpSetMarkedText)
+			.Addr(),
+		"v@:@{_NSRange=QQ}{_NSRange=QQ}",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"unmarkText",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> Unit].Of(MacImpUnmarkText).Addr(),
+		"v@:",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"validAttributesForMarkedText",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid].Of(MacImpValidAttributes).Addr(),
+		"@@:",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"attributedSubstringForProposedRange:actualRange:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, MacRange, ?*MacRange) -> ?*ffi.CVoid]
+			.Of(MacImpAttributedSubstring)
+			.Addr(),
+		"@@:{_NSRange=QQ}^{_NSRange=QQ}",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"insertText:replacementRange:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, MacRange) -> Unit]
+			.Of(MacImpInsertText)
+			.Addr(),
+		"v@:@{_NSRange=QQ}",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"characterIndexForPoint:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, MacPoint) -> U64].Of(MacImpCharIndexForPoint).Addr(),
+		"Q@:{CGPoint=dd}",
+	)
+	MacAddObjcMethod(
+		api,
+		cls,
+		"firstRectForCharacterRange:actualRange:",
+		ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid, MacRange, ?*MacRange) -> MacRect]
+			.Of(MacImpFirstRect)
+			.Addr(),
+		"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}",
+	)
+}
+
+fun MacImeSetCursorRect(rect: ImeCursorRect, viewHeight: I32) {
+	let st = match gMacImeState.Load() {
+		.Some(p) => p
+		.None => return
+	}
+	MacImeLockAcquire()
+	// SAFETY: `st` is protected by `gMacImeSpin`.
+	unsafe {
+		st[0].imeX = rect.x as F64
+		st[0].imeY = rect.y as F64
+		st[0].imeW = rect.width as F64
+		st[0].imeH = rect.height as F64
+		if viewHeight > 0 as I32 {
+			st[0].viewHeight = viewHeight as F64
+		}
+	}
+	MacImeLockRelease()
+}
+
+fun MacImeUpdateViewHeight(viewHeight: I32) {
+	if viewHeight <= 0 as I32 {
+		return
+	}
+	let st = match gMacImeState.Load() {
+		.Some(p) => p
+		.None => return
+	}
+	MacImeLockAcquire()
+	// SAFETY: `st` is protected by `gMacImeSpin`.
+	unsafe {
+		st[0].viewHeight = viewHeight as F64
+	}
+	MacImeLockRelease()
+}
+
+fun MacImeInterpretKeyEvent(api: MacWindowApi, viewOpt: ?*ffi.CVoid, ev: *ffi.CVoid) -> Bool {
+	let view = match viewOpt {
+		.Some(v) => v
+		.None => return false
+	}
+	let st = match MacEnsureImeState(api) {
+		.Some(p) => p
+		.None => return false
+	}
+	let arrCls = match MacClass(api, "NSArray") {
+		.Some(c) => c
+		.None => return false
+	}
+	let selArrWith = match MacSel(api, "arrayWithObjects:count:") {
+		.Some(s) => s
+		.None => return false
+	}
+	let selInterpret = match MacSel(api, "interpretKeyEvents:") {
+		.Some(s) => s
+		.None => return false
+	}
+	MacImeLockAcquire()
+	// SAFETY: `st` is protected by `gMacImeSpin`.
+	unsafe {
+		st[0].handledKey = 0u8
+	}
+	MacImeLockRelease()
+	let objs: Array[?*ffi.CVoid, 1] = [.Some(ev)]
+	let msgArr = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *?*ffi.CVoid, U64) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+	// SAFETY: Stack array holds one live `NSEvent*` valid for `+[NSArray arrayWithObjects:count:]`.
+	let evArr = match unsafe { msgArr.Call(arrCls, selArrWith, objs.AsPtr(), 1u64) } {
+		.Some(a) => a
+		.None => return false
+	}
+	// SAFETY: Routes key-down event through `-[NSView interpretKeyEvents:]` to drive macOS IME.
+	unsafe {
+		msgVoid1.Call(view, selInterpret, evArr)
+	}
+	MacImeLockAcquire()
+	// SAFETY: `st` is protected by `gMacImeSpin`.
+	let handled = unsafe { st[0].handledKey != 0u8 || st[0].markedLen > 0u64 }
+	MacImeLockRelease()
+	handled
+}
+
+fun MacDrainImeEvents(maxEvents: I64, var out: List[WindowEvent], var count: I64, var dropped: I64) {
+	let st = match gMacImeState.Load() {
+		.Some(p) => p
+		.None => return
+	}
+	var localEntries: Array[MacImeEntry, 128] = Array.Zero()
+	var n: I64 = 0
+	MacImeLockAcquire()
+	// SAFETY: `st` is protected by `gMacImeSpin`; snapshot unmanaged entries and reset count without GC alloc.
+	unsafe {
+		n = st[0].count
+		var i: I64 = 0
+		for i < n && i < MAC_IME_QUEUE_CAP {
+			localEntries[i] = st[0].entries[i]
+			st[0].entries[i] = MacImeEntry{
+				kind: 0u8
+				textPtr: .None
+				cursorStart: 0
+				cursorEnd: 0
+			}
+			i += 1
+		}
+		st[0].count = 0
+	}
+	MacImeLockRelease()
+	var i: I64 = 0
+	for i < n && i < MAC_IME_QUEUE_CAP {
+		let entry = localEntries[i]
+		let text = match entry.textPtr {
+			.Some(p) => {
+				// SAFETY: `p` is a NUL-terminated C-heap UTF-8 copy from `MacImePushEvent`, freed immediately below.
+				let s = unsafe { sffi.StringFromC(p) }
+				unsafe {
+					alloc.Free(p)
+				}
+				s
+			}
+			.None => ""
+		}
+		if entry.kind == MAC_IME_EV_PREEDIT {
+			MacPushEvent(
+				WindowEvent.ImePreedit{
+					text: text
+					cursorStart: entry.cursorStart
+					cursorEnd: entry.cursorEnd
+				},
+				maxEvents,
+				var out,
+				var count,
+				var dropped,
+			)
+		} else if entry.kind == MAC_IME_EV_COMMIT && text.Len() > 0 {
+			MacPushEvent(WindowEvent.ImeCommit{ text: text }, maxEvents, var out, var count, var dropped)
+		}
+		i += 1
+	}
+}

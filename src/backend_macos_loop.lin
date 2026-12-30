@@ -75,8 +75,20 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 		}
 		// SAFETY: Forward event to `NSApplication` and inspect normalized type.
 		let evType = unsafe { msgU64.Call(ev, selType) }
-		unsafe {
-			msgVoid1.Call(app, selSend, ev)
+		var keyFlags: U64 = b.lastModFlags
+		var routeViaIme = false
+		if evType == NS_EV_KEY_DOWN {
+			if let .Some(sMod) = selModFlags {
+				// SAFETY: `ev` is a live key-down `NSEvent*`; `modifierFlags` returns scalar `U64`.
+				keyFlags = unsafe { msgU64.Call(ev, sMod) }
+			}
+			routeViaIme = (keyFlags & (NS_MOD_CMD | NS_MOD_CTRL)) == 0u64 && b.contentView != .None
+		}
+		if !routeViaIme {
+			// SAFETY: Forward non-IME events (and Cmd/Ctrl shortcuts) to `NSApplication`.
+			unsafe {
+				msgVoid1.Call(app, selSend, ev)
+			}
 		}
 		if evType == NS_EV_FLAGS_CHANGED {
 			if let .Some(sMod) = selModFlags {
@@ -85,12 +97,7 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 				MacSyncModifiers(var b, flags, maxEvents, var out, var count, var dropped)
 			}
 		} else if evType == NS_EV_KEY_DOWN {
-			var flags: U64 = b.lastModFlags
-			if let .Some(sMod) = selModFlags {
-				// SAFETY: `ev` is a live key-down `NSEvent*`; `modifierFlags` returns scalar `U64`.
-				flags = unsafe { msgU64.Call(ev, sMod) }
-				MacSyncModifiers(var b, flags, maxEvents, var out, var count, var dropped)
-			}
+			MacSyncModifiers(var b, keyFlags, maxEvents, var out, var count, var dropped)
 			let kc = match selKeyCode {
 				// SAFETY: `ev` is a live key-down `NSEvent*`; `keyCode` returns scalar `U16`.
 				.Some(s) => MapMacKeyCode(unsafe { msgU16.Call(ev, s) })
@@ -102,8 +109,15 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 				.None => false
 			}
 			MacPushEvent(WindowEvent.KeyDown{ key: kc; repeat: rep }, maxEvents, var out, var count, var dropped)
-			if (flags & (NS_MOD_CMD | NS_MOD_CTRL)) == 0u64 {
-				MacEmitEventTextInput(api, ev, selChars, selUtf8, maxEvents, var out, var count, var dropped)
+			if (keyFlags & (NS_MOD_CMD | NS_MOD_CTRL)) == 0u64 {
+				let imeHandled = if routeViaIme {
+					MacImeInterpretKeyEvent(api, b.contentView, ev)
+				} else {
+					false
+				}
+				if !imeHandled {
+					MacEmitEventTextInput(api, ev, selChars, selUtf8, maxEvents, var out, var count, var dropped)
+				}
 			}
 		} else if evType == NS_EV_KEY_UP {
 			if let .Some(sMod) = selModFlags {
@@ -196,6 +210,7 @@ fun PlatformPollEvents(var b: NativeBackend, maxEvents: I64, var out: List[Windo
 		}
 	}
 	MacSyncBounds(var b, maxEvents, var out, var count, var dropped)
+	MacDrainImeEvents(maxEvents, var out, var count, var dropped)
 	MacDrainDroppedPaths(maxEvents, var out, var count, var dropped)
 	if b.wasVisible && !b.emittedClose {
 		if let .Some(win) = b.window {
@@ -429,21 +444,33 @@ fun PlatformSetClipboardText(var b: NativeBackend, text: String) -> Unit ! Windo
 
 fun PlatformSetImeCursorRect(var b: NativeBackend, rect: ImeCursorRect) -> Unit ! WindowError {
 	b.imeRect = rect
+	MacImeSetCursorRect(rect, b.lastHeight)
 	let api = b.api
 	let pool = MacPoolBegin(api)
 	defer {
 		MacPoolDrain(api, pool)
 	}
-	if let .Some(cls) = MacClass(api, "NSTextInputContext") {
-		if let .Some(selCur) = MacSel(api, "currentInputContext") {
-			let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
-			// SAFETY: Invokes `+[NSTextInputContext currentInputContext]` with exact ObjC IMP signature.
-			if let .Some(ctx) = unsafe { msg0.Call(cls, selCur) } {
-				if let .Some(selInv) = MacSel(api, "invalidateCharacterCoordinates") {
-					let msgVoid = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	if let .Some(selInv) = MacSel(api, "invalidateCharacterCoordinates") {
+		if let .Some(cls) = MacClass(api, "NSTextInputContext") {
+			if let .Some(selCur) = MacSel(api, "currentInputContext") {
+				// SAFETY: Invokes `+[NSTextInputContext currentInputContext]` with exact ObjC IMP signature.
+				if let .Some(ctx) = unsafe { msg0.Call(cls, selCur) } {
 					// SAFETY: Notifies AppKit IME candidate window to re-query updated coordinates.
 					unsafe {
 						msgVoid.Call(ctx, selInv)
+					}
+				}
+			}
+		}
+		if let .Some(cv) = b.contentView {
+			if let .Some(selInputCtx) = MacSel(api, "inputContext") {
+				// SAFETY: Queries `-[NSView inputContext]` on live `LinWindowDropView*`.
+				if let .Some(vctx) = unsafe { msg0.Call(cv, selInputCtx) } {
+					// SAFETY: Invalidates cached coordinates on the view's `NSTextInputContext`.
+					unsafe {
+						msgVoid.Call(vctx, selInv)
 					}
 				}
 			}

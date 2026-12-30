@@ -64,6 +64,8 @@ struct X11Api {
 	xConvertSelection: ?dynload.DynSymbol
 	xChangeProperty: ?dynload.DynSymbol
 	xGetWindowProperty: ?dynload.DynSymbol
+	xSendEvent: ?dynload.DynSymbol
+	xResourceManagerString: ?dynload.DynSymbol
 	glxChooseVisual: ?dynload.DynSymbol
 	glxCreateContext: ?dynload.DynSymbol
 	glxMakeCurrent: ?dynload.DynSymbol
@@ -81,7 +83,18 @@ struct X11Backend {
 	wmDeleteAtom: U64
 	clipboardAtom: U64
 	utf8Atom: U64
+	xdndAwareAtom: U64
+	xdndEnterAtom: U64
+	xdndPositionAtom: U64
+	xdndStatusAtom: U64
 	xdndDropAtom: U64
+	xdndFinishedAtom: U64
+	xdndSelectionAtom: U64
+	xdndActionCopyAtom: U64
+	xdndUriListAtom: U64
+	xdndPropertyAtom: U64
+	xdndSourceWin: U64
+	xdndVersion: U64
 	glxCtx: ?*ffi.CVoid
 	width: I32
 	height: I32
@@ -156,6 +169,8 @@ fun ResolveX11Api(x11: dynload.DynHandle, path: String) -> X11Api ! dynload.DynE
 		xConvertSelection: X11OptSym(x11, "XConvertSelection")
 		xChangeProperty: X11OptSym(x11, "XChangeProperty")
 		xGetWindowProperty: X11OptSym(x11, "XGetWindowProperty")
+		xSendEvent: X11OptSym(x11, "XSendEvent")
+		xResourceManagerString: X11OptSym(x11, "XResourceManagerString")
 		glxChooseVisual: glxChoose
 		glxCreateContext: glxCreate
 		glxMakeCurrent: glxMakeCur

@@ -198,7 +198,7 @@ struct Win32Api {
 	immGetCompositionStringA: ?dynload.DynSymbol
 	immReleaseContext: ?dynload.DynSymbol
 	dragAcceptFiles: ?dynload.DynSymbol
-	dragQueryFileA: ?dynload.DynSymbol
+	dragQueryFileW: ?dynload.DynSymbol
 	dragFinish: ?dynload.DynSymbol
 	wglCreateContext: ?dynload.DynSymbol
 	wglDeleteContext: ?dynload.DynSymbol
@@ -229,6 +229,7 @@ let gWinApiSlot: Channel[Win32Api] = Channel[Win32Api].New(1)
 let gWinClassReady: atomic.Bool = atomic.Bool.New(false)
 let gWinDefProcAddr: atomic.U64 = atomic.U64.New(0u64)
 let gWinCloseRequested: atomic.Bool = atomic.Bool.New(false)
+let gWinPendingDpi: atomic.U32 = atomic.U32.New(0u32)
 
 fun WinOptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
 	match dynload.Sym(handle, name) {
@@ -256,7 +257,7 @@ fun ResolveWin32Api(user32: dynload.DynHandle, path: String) -> Win32Api ! dynlo
 	var dragFin: ?dynload.DynSymbol = .None
 	if let .Ok(shell32) = dynload.Open("shell32.dll") {
 		dragAccept = WinOptSym(shell32, "DragAcceptFiles")
-		dragQuery = WinOptSym(shell32, "DragQueryFileA")
+		dragQuery = WinOptSym(shell32, "DragQueryFileW")
 		dragFin = WinOptSym(shell32, "DragFinish")
 	}
 	var wglCreate: ?dynload.DynSymbol = .None
@@ -301,7 +302,7 @@ fun ResolveWin32Api(user32: dynload.DynHandle, path: String) -> Win32Api ! dynlo
 		immGetCompositionStringA: immGetComp
 		immReleaseContext: immRelCtx
 		dragAcceptFiles: dragAccept
-		dragQueryFileA: dragQuery
+		dragQueryFileW: dragQuery
 		dragFinish: dragFin
 		wglCreateContext: wglCreate
 		wglDeleteContext: wglDelete
@@ -348,6 +349,12 @@ fun LinWindowWndProc(hwnd: ?*ffi.CVoid, msg: U32, wParam: USize, lParam: ISize) 
 	}
 	if msg == WM_DESTROY {
 		return 0 as ISize
+	}
+	if msg == WM_DPICHANGED {
+		let dpi = ((wParam as U64) & 0xFFFFu64) as U32
+		if dpi > 0u32 {
+			gWinPendingDpi.Store(dpi)
+		}
 	}
 	let addr = gWinDefProcAddr.Load()
 	if addr == 0u64 {

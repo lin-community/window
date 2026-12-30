@@ -31,6 +31,7 @@ pub struct WindowConfig {
 	pub enableGlContext: Bool = false
 	pub maxEventsPerPoll: I64 = 1024
 	pub maxPixelsBytes: I64 = 67_108_864
+	pub preferGpuSurface: Bool = false
 }
 
 def WindowConfig {

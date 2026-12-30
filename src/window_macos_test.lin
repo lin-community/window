@@ -372,3 +372,184 @@ fun TestMacOSAppDelegateAndDropViewFileDrop(t: ^testing.Test) {
 	}
 	t.Assert(sawDrop, "PollEvents must emit WindowEvent.FileDrop after application:openFile:")
 }
+
+@Test
+fun TestMacOSImeTextInputClientAndMetalGpuSurface(t: ^testing.Test) {
+	// 1. Live `NSTextInputClient` verification on `LinWindowDropView`.
+	var cfg = WindowConfig.Default()
+	cfg.title = "Lin IME Probe"
+	cfg.width = 500 as I32
+	cfg.height = 360 as I32
+	cfg.visible = false
+	var win = match Window.Open(cfg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("Window.Open failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+	let api = match LoadMacWindowApi() {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("LoadMacWindowApi failed: " + e.ToString())
+			return
+		}
+	}
+	let pool = MacPoolBegin(api)
+	defer {
+		MacPoolDrain(api, pool)
+	}
+	let handle = win.NativeHandle()
+	t.Assert(handle.IsValid(), "IME test window handle must be valid")
+	let viewPtr = handle.displayOrView as *ffi.CVoid
+
+	// Set logical IME cursor rect and query `firstRectForCharacterRange:actualRange:`.
+	match win.SetImeCursorRect(120 as I32, 80 as I32, 2 as I32, 24 as I32) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetImeCursorRect failed: " + e.ToString())
+	}
+	if let .Some(selFirstRect) = MacSel(api, "firstRectForCharacterRange:actualRange:") {
+		var actualRange = MacRange{ location: 0u64; length: 0u64 }
+		// SAFETY: Stack-allocated `actualRange` lives across synchronous `firstRectForCharacterRange:actualRange:`.
+		let rangePtr = unsafe { &actualRange }
+		match MacMsgSendFirstRect(api, viewPtr, selFirstRect, MacRange{ location: 0u64; length: 1u64 }, .Some(rangePtr)) {
+			.Some(r) => {
+				t.Assert(r.x == r.x && r.y == r.y && r.w == r.w && r.h == r.h, "firstRect must be finite")
+				t.Assert(
+					r.x > -100000.0 && r.x < 100000.0 && r.y > -100000.0 && r.y < 100000.0,
+					"firstRect origin finite",
+				)
+				t.Assert(r.w >= 2.0 && r.h >= 24.0, "firstRect size reflects ImeCursorRect")
+			}
+			.None => t.Fail("MacMsgSendFirstRect returned None")
+		}
+	} else {
+		t.Fail("missing firstRectForCharacterRange:actualRange: selector")
+	}
+
+	// Drive `setMarkedText:selectedRange:replacementRange:` with Chinese preedit text.
+	let msgSetMarked = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, MacRange, MacRange) -> Unit]()
+	let msgU8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U8]()
+	let msgInsert = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, MacRange) -> Unit]()
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let selHasMarked = MacSel(api, "hasMarkedText")
+	if let .Some(selSetMarked) = MacSel(api, "setMarkedText:selectedRange:replacementRange:") {
+		if let .Some(preeditNs) = MacNSString(api, "zhong中") {
+			// SAFETY: Invokes `-[LinWindowDropView setMarkedText:selectedRange:replacementRange:]` with live `NSString*`.
+			unsafe {
+				msgSetMarked.Call(
+					viewPtr,
+					selSetMarked,
+					preeditNs,
+					MacRange{ location: 6u64; length: 0u64 },
+					MacRange{ location: MAC_NS_NOT_FOUND; length: 0u64 },
+				)
+			}
+		} else {
+			t.Fail("failed to create preedit NSString")
+		}
+	} else {
+		t.Fail("missing setMarkedText selector")
+	}
+	if let .Some(shm) = selHasMarked {
+		// SAFETY: Invokes `-[LinWindowDropView hasMarkedText]` returning scalar `BOOL`.
+		t.Assert(unsafe { msgU8.Call(viewPtr, shm) != 0u8 }, "hasMarkedText must be YES during preedit")
+	}
+	var sawPreedit = false
+	if let .Ok(preEvs) = win.PollEvents() {
+		var pi: I64 = 0
+		for pi < preEvs.Len() {
+			match preEvs[pi] {
+				.ImePreedit{ text; cursorStart; cursorEnd } => {
+					t.Equal(text, "zhong中", "ImePreedit text must match")
+					t.Equal(cursorStart, text.Len(), "ImePreedit cursorStart converted to UTF-8 offset")
+					t.Equal(cursorEnd, text.Len(), "ImePreedit cursorEnd converted to UTF-8 offset")
+					sawPreedit = true
+				}
+				_ => {}
+			}
+			pi += 1
+		}
+	}
+	t.Assert(sawPreedit, "PollEvents must emit WindowEvent.ImePreedit after setMarkedText:")
+
+	// Drive `insertText:replacementRange:` with Chinese committed text.
+	if let .Some(selInsertText) = MacSel(api, "insertText:replacementRange:") {
+		if let .Some(commitNs) = MacNSString(api, "中文测试") {
+			// SAFETY: Invokes `-[LinWindowDropView insertText:replacementRange:]` with live `NSString*`.
+			unsafe {
+				msgInsert.Call(viewPtr, selInsertText, commitNs, MacRange{ location: MAC_NS_NOT_FOUND; length: 0u64 })
+			}
+		}
+	}
+	if let .Some(shm) = selHasMarked {
+		// SAFETY: Invokes `-[LinWindowDropView hasMarkedText]` after commit.
+		t.Assert(unsafe { msgU8.Call(viewPtr, shm) == 0u8 }, "hasMarkedText must be NO after insertText:")
+	}
+	if let .Some(selUnmark) = MacSel(api, "unmarkText") {
+		// SAFETY: Invokes `-[LinWindowDropView unmarkText]` cleanly as no-op when already unmarked.
+		unsafe {
+			msgVoid0.Call(viewPtr, selUnmark)
+		}
+	}
+	var sawCommit = false
+	if let .Ok(commitEvs) = win.PollEvents() {
+		var ci: I64 = 0
+		for ci < commitEvs.Len() {
+			match commitEvs[ci] {
+				.ImeCommit{ text } => {
+					t.Equal(text, "中文测试", "ImeCommit text must match")
+					sawCommit = true
+				}
+				_ => {}
+			}
+			ci += 1
+		}
+	}
+	t.Assert(sawCommit, "PollEvents must emit WindowEvent.ImeCommit after insertText:")
+
+	// 2. Live `preferGpuSurface: true` attaches a real `CAMetalLayer` with matching `contentsScale`.
+	var gpuCfg = WindowConfig.Default()
+	gpuCfg.title = "Lin Metal Surface Probe"
+	gpuCfg.width = 320 as I32
+	gpuCfg.height = 240 as I32
+	gpuCfg.visible = false
+	gpuCfg.preferGpuSurface = true
+	var gpuWin = match Window.Open(gpuCfg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("Window.Open(preferGpuSurface: true) failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		gpuWin.Close()
+	}
+	let gpuHandle = gpuWin.NativeHandle()
+	t.Assert(gpuHandle.IsValid() && gpuHandle.layerHandle != 0usize, "Metal handle and layerHandle must be valid")
+	let layerPtr = gpuHandle.layerHandle as *ffi.CVoid
+	let msgU8Obj = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> U8]()
+	if let .Some(metalCls) = MacClass(api, "CAMetalLayer") {
+		if let .Some(selIsKind) = MacSel(api, "isKindOfClass:") {
+			// SAFETY: Queries `-[layer isKindOfClass:CAMetalLayer]` on live retained layer handle.
+			t.Assert(
+				unsafe { msgU8Obj.Call(layerPtr, selIsKind, metalCls) != 0u8 },
+				"preferGpuSurface attaches CAMetalLayer",
+			)
+		}
+	} else {
+		t.Fail("CAMetalLayer class unavailable on macOS")
+	}
+	if let .Some(selCS) = MacSel(api, "contentsScale") {
+		let msgF64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> F64]()
+		// SAFETY: Queries `-[CAMetalLayer contentsScale]` returning scalar `CGFloat` (`F64`).
+		t.Equal(
+			unsafe { msgF64.Call(layerPtr, selCS) },
+			gpuWin.ScaleFactor(),
+			"CAMetalLayer.contentsScale matches window",
+		)
+	}
+}

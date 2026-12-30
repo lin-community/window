@@ -56,6 +56,45 @@ fun MacMsgSendRect(api: MacWindowApi, target: *ffi.CVoid, sel: *ffi.CVoid) -> ?M
 	.Some(out)
 }
 
+@When(BuildTarget.ARCH == .AArch64)
+fun MacMsgSendFirstRect(
+	api: MacWindowApi,
+	target: *ffi.CVoid,
+	sel: *ffi.CVoid,
+	range: MacRange,
+	actualRange: ?*MacRange,
+) -> ?MacRect {
+	let msgFn = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, MacRange, ?*MacRange) -> MacRect]()
+	// SAFETY: On ARM64 DarwinPCS, 4-double `NSRect` HFA is returned in `d0..d3` via `objc_msgSend`.
+	.Some(unsafe { msgFn.Call(target, sel, range, actualRange) })
+}
+
+@When(BuildTarget.ARCH != .AArch64)
+fun MacMsgSendFirstRect(
+	api: MacWindowApi,
+	target: *ffi.CVoid,
+	sel: *ffi.CVoid,
+	range: MacRange,
+	actualRange: ?*MacRange,
+) -> ?MacRect {
+	let stret = match api.objcMsgSendStret {
+		.Some(sym) => sym
+		.None => return .None
+	}
+	let msgStret = stret.AsFunc[(*MacRect, *ffi.CVoid, *ffi.CVoid, MacRange, ?*MacRange) -> Unit]()
+	var out = MacRect{
+		x: 0.0
+		y: 0.0
+		w: 0.0
+		h: 0.0
+	}
+	// SAFETY: On x86_64 SysV ABI, 32-byte `NSRect` uses `objc_msgSend_stret` writing into stack-allocated `out`.
+	unsafe {
+		msgStret.Call(&out, target, sel, range, actualRange)
+	}
+	.Some(out)
+}
+
 fun MacQueryViewBounds(api: MacWindowApi, view: ?*ffi.CVoid) -> ?MacRect {
 	let cv = match view {
 		.Some(v) => v
@@ -99,6 +138,60 @@ fun MacSetLayerScale(api: MacWindowApi, layer: *ffi.CVoid, scale: F64) {
 	}
 }
 
+fun MacAttachSurfaceLayer(api: MacWindowApi, cv: *ffi.CVoid, scale: F64, preferGpuSurface: Bool) -> ?*ffi.CVoid {
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	let msgVoidU8 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, U8) -> Unit]()
+	if preferGpuSurface {
+		if let .Some(metalCls) = MacClass(api, "CAMetalLayer") {
+			if let .Some(selAlloc) = MacSel(api, "alloc") {
+				if let .Some(selInit) = MacSel(api, "init") {
+					if let .Some(selSetLayer) = MacSel(api, "setLayer:") {
+						if let .Some(selWants) = MacSel(api, "setWantsLayer:") {
+							// SAFETY: Allocates and initializes `CAMetalLayer` via `[[CAMetalLayer alloc] init]`.
+							if let .Some(raw) = unsafe { msg0.Call(metalCls, selAlloc) } {
+								// SAFETY: Initializes freshly allocated `CAMetalLayer`.
+								if let .Some(metalLayer) = unsafe { msg0.Call(raw, selInit) } {
+									MacSetLayerScale(api, metalLayer, scale)
+									// SAFETY: Attaches `CAMetalLayer` to `NSView` (`setLayer:` before `setWantsLayer:YES` for layer-hosting).
+									unsafe {
+										msgVoid1.Call(cv, selSetLayer, .Some(metalLayer))
+										msgVoidU8.Call(cv, selWants, 1u8)
+									}
+									// `NSView` retains `metalLayer`; release our owned `alloc/init` ref.
+									MacRelease(api, .Some(metalLayer))
+									if let .Some(selLayer) = MacSel(api, "layer") {
+										// SAFETY: Retrieves retained `CAMetalLayer*` owned by `contentView`.
+										if let .Some(attached) = unsafe { msg0.Call(cv, selLayer) } {
+											return .Some(attached)
+										}
+									}
+								} else {
+									MacRelease(api, .Some(raw))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if let .Some(selWants) = MacSel(api, "setWantsLayer:") {
+		// SAFETY: Enables standard layer-backing for `CGImage` software presentation.
+		unsafe {
+			msgVoidU8.Call(cv, selWants, 1u8)
+		}
+	}
+	if let .Some(selLayer) = MacSel(api, "layer") {
+		// SAFETY: Retrieves `CALayer*` owned by `contentView`.
+		if let .Some(l) = unsafe { msg0.Call(cv, selLayer) } {
+			MacSetLayerScale(api, l, scale)
+			return .Some(l)
+		}
+	}
+	.None
+}
+
 fun MacPushEvent(ev: WindowEvent, maxEvents: I64, var out: List[WindowEvent], var count: I64, var dropped: I64) {
 	if count < maxEvents {
 		out.Push(ev)
@@ -116,6 +209,7 @@ fun MacSyncBounds(var b: NativeBackend, maxEvents: I64, var out: List[WindowEven
 			if lw > 0 as I32 && lh > 0 as I32 && (lw != b.lastWidth || lh != b.lastHeight) {
 				b.lastWidth = lw
 				b.lastHeight = lh
+				MacImeUpdateViewHeight(lh)
 				MacPushEvent(WindowEvent.Resized{ width: lw; height: lh }, maxEvents, var out, var count, var dropped)
 			}
 		}

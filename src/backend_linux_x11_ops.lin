@@ -31,7 +31,6 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	let defVis = api.xDefaultVisual.AsFunc[(*ffi.CVoid, I32) -> ?*ffi.CVoid]()
 	let defDepth = api.xDefaultDepth.AsFunc[(*ffi.CVoid, I32) -> I32]()
 	let defGc = api.xDefaultGc.AsFunc[(*ffi.CVoid, I32) -> ?*ffi.CVoid]()
-	let internAtom = api.xInternAtom.AsFunc[(*ffi.CVoid, *U8, I32) -> U64]()
 	let setProtocols = api.xSetWmProtocols.AsFunc[(*ffi.CVoid, U64, *U64, I32) -> I32]()
 
 	// SAFETY: `display` is a live X11 `Display*` for `XDefaultScreen`.
@@ -59,30 +58,20 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 		X11_FOCUS_CHANGE_MASK
 	// SAFETY: Registers standard X11 event mask on live window.
 	_ = unsafe { selectInput.Call(display, winId, mask) }
-	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
-	let wmDelete = WithCStringI64("WM_DELETE_WINDOW") { cname =>
-		unsafe {
-			internAtom.Call(display, cname, 0 as I32) as I64
-		}
-	} as U64
-	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
-	let clipboardAtom = WithCStringI64("CLIPBOARD") { cname =>
-		unsafe {
-			internAtom.Call(display, cname, 0 as I32) as I64
-		}
-	} as U64
-	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
-	let utf8Atom = WithCStringI64("UTF8_STRING") { cname =>
-		unsafe {
-			internAtom.Call(display, cname, 0 as I32) as I64
-		}
-	} as U64
-	// SAFETY: `cname` is a pinned NUL-terminated ASCII atom name for `XInternAtom`.
-	let xdndDropAtom = WithCStringI64("XdndDrop") { cname =>
-		unsafe {
-			internAtom.Call(display, cname, 0 as I32) as I64
-		}
-	} as U64
+	let wmDelete = X11Intern(api, display, "WM_DELETE_WINDOW")
+	let clipboardAtom = X11Intern(api, display, "CLIPBOARD")
+	let utf8Atom = X11Intern(api, display, "UTF8_STRING")
+	let xdndAwareAtom = X11Intern(api, display, "XdndAware")
+	let xdndEnterAtom = X11Intern(api, display, "XdndEnter")
+	let xdndPositionAtom = X11Intern(api, display, "XdndPosition")
+	let xdndStatusAtom = X11Intern(api, display, "XdndStatus")
+	let xdndDropAtom = X11Intern(api, display, "XdndDrop")
+	let xdndFinishedAtom = X11Intern(api, display, "XdndFinished")
+	let xdndSelectionAtom = X11Intern(api, display, "XdndSelection")
+	let xdndActionCopyAtom = X11Intern(api, display, "XdndActionCopy")
+	let xdndUriListAtom = X11Intern(api, display, "text/uri-list")
+	let xdndPropertyAtom = X11Intern(api, display, "LIN_XDND_DATA")
+	X11RegisterXdndAware(api, display, winId, xdndAwareAtom)
 	if wmDelete != 0u64 {
 		let atomArr: Array[U64, 1] = [wmDelete]
 		// SAFETY: Stack array holds one valid `Atom` for `XSetWMProtocols`.
@@ -148,6 +137,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	let depth = unsafe { defDepth.Call(display, screen) }
 	// SAFETY: Queries default GC for the live X11 display.
 	let gc = unsafe { defGc.Call(display, screen) }
+	let scale = X11QueryScale(api, display)
 	let handle = NativeSurfaceHandle{
 		backend: .LinuxX11
 		windowHandle: winId as USize
@@ -175,17 +165,28 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 				wmDeleteAtom: wmDelete
 				clipboardAtom: clipboardAtom
 				utf8Atom: utf8Atom
+				xdndAwareAtom: xdndAwareAtom
+				xdndEnterAtom: xdndEnterAtom
+				xdndPositionAtom: xdndPositionAtom
+				xdndStatusAtom: xdndStatusAtom
 				xdndDropAtom: xdndDropAtom
+				xdndFinishedAtom: xdndFinishedAtom
+				xdndSelectionAtom: xdndSelectionAtom
+				xdndActionCopyAtom: xdndActionCopyAtom
+				xdndUriListAtom: xdndUriListAtom
+				xdndPropertyAtom: xdndPropertyAtom
+				xdndSourceWin: 0u64
+				xdndVersion: 0u64
 				glxCtx: glxCtx
 				width: cfg.width
 				height: cfg.height
-				scale: 1.0
+				scale: scale
 				imeRect: ImeCursorRect{}
 				clipboardText: ""
 			})
 		}
 		handle: handle
-		scale: 1.0
+		scale: scale
 	})
 }
 
@@ -207,7 +208,11 @@ fun X11PollEvents(var b: X11Backend, maxEvents: I64, var out: List[WindowEvent])
 		if evType == X11_EV_CLIENT_MESSAGE {
 			if ev.words[7] as U64 == b.wmDeleteAtom && b.wmDeleteAtom != 0u64 {
 				mapped = .Some(WindowEvent.CloseRequested)
+			} else {
+				_ = X11HandleXdndClientMessage(var b, display, ev)
 			}
+		} else if evType == X11_EV_SELECTION_NOTIFY {
+			mapped = X11HandleXdndSelectionNotify(var b, display, ev)
 		} else if evType == X11_EV_FOCUS_IN {
 			mapped = .Some(WindowEvent.Focused{ focused: true })
 		} else if evType == X11_EV_FOCUS_OUT {
