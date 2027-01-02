@@ -19,7 +19,7 @@
 ## 环境要求
 
 - **Lin**：`>= 0.22.0`
-- **依赖**：`"lin-community/dynload" = ">=0.1.6"`
+- **依赖**：`"lin-community/dynload" = ">=0.1.7"`
 
 ## 快速开始
 
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-window = { pkg = "lin-community/window", version = "0.1.2" }
+"lin-community/window" = "0.1.7"
 ```
 
 示例：
@@ -72,16 +72,14 @@ fun RunFrame() -> Unit ! window.WindowError {
 
 ## Performance Baselines（性能基线）
 
-最新参考中位数（`aarch64-macos`）：`ConvertRgbaToBgra720p` `467.4 us`（`7.35 GB/s`）、`StridePad` `115.4 us`（`7.44 GB/s`）、`MockPresentRgba320p` `18.3 us`、`MockPollEvents128` `15.3 us`。
+使用 `lin 0.22.0`（`lin bench --opt speed --time 100ms --samples 3 .`，`aarch64-macos`，`v0.1.7`）实测：
 
-历史实测环境：`lin bench . --samples 5 --time 200ms`（`lin 0.21.3`，`aarch64-macos`，`warmup=50ms`，空闲机单队列串行采集）：
-
-| Benchmark | Median | Variance | Throughput | Allocs/op | 备注 |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| `BenchConvertRgbaToBgra720p` | `2.6 ms` | ±0.8% | `1.34 GB/s` | `0 B / 0` | 稳态复用 `dst`（达到 `< 3 ms` 软目标） |
-| `BenchConvertRgbaToBgraStridePad` | `640.1 µs` | ±0.5% | `1.34 GB/s` | `0 B / 0` | 行填充 stride `2600` B（达到 `< 1 ms` 软目标） |
-| `BenchMockPresentRgba320p` | `8.3 µs` | ±0.6% | `34.67 GB/s` | `0 B / 0` | `320x240` mock 呈现（`core.mem.Copy` 快路径） |
-| `BenchMockPollEvents128` | `67.4 µs` | ±0.6% | — | `4.1 KB / 3` | 单次 128 条混合事件（含注入与返回列表分配） |
+| Benchmark | Median | Throughput | Allocs/op | 备注 |
+| :--- | :---: | :---: | :---: | :--- |
+| `BenchConvertRgbaToBgra720p` | `1.5 ms` | `2.34 GB/s` | `0 B / 0` | 稳态复用 `dst` |
+| `BenchConvertRgbaToBgraStridePad` | `392.5 us` | `2.19 GB/s` | `0 B / 0` | 行填充 stride `2600` B |
+| `BenchMockPresentRgba320p` | `7.7 us` | `37.10 GB/s` | `0 B / 0` | `320x240` mock 呈现（`core.mem.Copy` 快路径） |
+| `BenchMockPollEvents128` | `18.4 us` | — | `5.1 KB / 3` | 单次 128 条混合事件 |
 
 ## Known Limitations（已知限制）
 

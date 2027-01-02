@@ -180,6 +180,42 @@ fun WinCreateGlContext(api: Win32Api, hdc: *ffi.CVoid, cfg: WindowConfig) -> ?*f
 	.Some(legacyCtx)
 }
 
+fun BuildWinWndClassExA(hInst: ?*ffi.CVoid, cname: *U8) -> WinWndClassExA {
+	WinWndClassExA{
+		cbSize: 80u32
+		style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC
+		lpfnWndProc: ffi.CFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize].Of(LinWindowWndProc)
+		cbClsExtra: 0 as I32
+		cbWndExtra: 0 as I32
+		hInstance: hInst
+		hIcon: .None
+		hCursor: .None
+		hbrBackground: .None
+		lpszMenuName: .None
+		lpszClassName: .Some(cname)
+		hIconSm: .None
+	}
+}
+
+fun RegisterWinWindowClass(
+	regFn: ffi.CFunc[(*WinWndClassExA) -> U16],
+	getErrFn: ffi.CFunc[() -> U32],
+	hInst: ?*ffi.CVoid,
+	cname: *U8,
+) -> I64 {
+	var wc = BuildWinWndClassExA(hInst, cname)
+	// SAFETY: `&wc` points to a stack-allocated initialized `WNDCLASSEXA` valid for synchronous `RegisterClassExA`.
+	let atom = unsafe { CallWinRegisterClassExA(regFn, &wc) }
+	if atom == 0u16 {
+		// SAFETY: Queries thread-local Win32 error code immediately after failed `RegisterClassExA`.
+		let errCode = unsafe { getErrFn.Call() }
+		if errCode != ERROR_CLASS_ALREADY_EXISTS {
+			return errCode as I64
+		}
+	}
+	0
+}
+
 fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	let api = try LoadWin32Api()
 	gWinCloseRequested.Store(false)
@@ -191,34 +227,7 @@ fun PlatformOpenWindow(cfg: WindowConfig) -> PlatformOpenResult ! WindowError {
 	if !gWinClassReady.Load() {
 		let regFn = api.registerClassExA.AsFunc[(*WinWndClassExA) -> U16]()
 		let getErrFn = api.getLastError.AsFunc[() -> U32]()
-		let regOk = WithCStringI64(className) { cname =>
-			var wc = WinWndClassExA{
-				cbSize: 80u32
-				style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC
-				lpfnWndProc: ffi.CFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize].Of(LinWindowWndProc)
-				cbClsExtra: 0 as I32
-				cbWndExtra: 0 as I32
-				hInstance: hInst
-				hIcon: .None
-				hCursor: .None
-				hbrBackground: .None
-				lpszMenuName: .None
-				lpszClassName: .Some(cname)
-				hIconSm: .None
-			}
-			let atom = unsafe {
-				// SAFETY: `&wc` points to a stack-allocated initialized `WNDCLASSEXA` valid for synchronous `RegisterClassExA`.
-				CallWinRegisterClassExA(regFn, &wc)
-			}
-			if atom == 0u16 {
-				// SAFETY: Queries thread-local Win32 error code immediately after failed `RegisterClassExA`.
-				let errCode = unsafe { getErrFn.Call() }
-				if errCode != ERROR_CLASS_ALREADY_EXISTS {
-					return errCode as I64
-				}
-			}
-			0
-		}
+		let regOk = WithCStringI64(className) { cname => RegisterWinWindowClass(regFn, getErrFn, hInst, cname) }
 		if regOk != 0 {
 			return .Err(WindowError.WithCode(.WindowCreateFailed, regOk as I32, "RegisterClassExA failed"))
 		}

@@ -275,6 +275,7 @@ fun MacImpAppShouldReopen(selfObj: ?*ffi.CVoid, cmd: ?*ffi.CVoid, app: ?*ffi.CVo
 					let selWins = unsafe { st[0].selWindows }
 					let selCount = unsafe { st[0].selCount }
 					let selAt = unsafe { st[0].selObjAtIndex }
+					// SAFETY: `st` cached selector remains valid for process lifetime.
 					let selMakeKey = unsafe { st[0].selMakeKey }
 					if let .Some(sw) = selWins {
 						if let .Some(sc) = selCount {

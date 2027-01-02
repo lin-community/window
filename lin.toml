@@ -1,6 +1,6 @@
 [package]
 name = "window"
-version = "0.1.6"
+version = "0.1.7"
 lin = ">=0.22.0"
 entry = "src"
 description = "Cross-platform native window, event queue, RGBA8888 presentation, and surface handle bindings via dynload (zero third-party C DLLs), with deterministic MockWindow backend."

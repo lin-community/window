@@ -19,7 +19,7 @@ Cross-platform native window, input event queue, `RGBA8888` software presentatio
 ## Requirements
 
 - **Lin**: `>= 0.22.0`
-- **Dependency**: `"lin-community/dynload" = ">=0.1.6"`
+- **Dependency**: `"lin-community/dynload" = ">=0.1.7"`
 
 ## Quick Start
 
@@ -27,7 +27,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-window = { pkg = "lin-community/window", version = "0.1.2" }
+"lin-community/window" = "0.1.7"
 ```
 
 Example:
@@ -72,16 +72,14 @@ All system dynamic libraries are loaded via `dynload.SafeRegistry` and retained 
 
 ## Performance Baselines
 
-Latest recorded medians (`aarch64-macos`): `ConvertRgbaToBgra720p` `467.4 us` (`7.35 GB/s`), `StridePad` `115.4 us` (`7.44 GB/s`), `MockPresentRgba320p` `18.3 us`, `MockPollEvents128` `15.3 us`.
+Recorded with `lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`, `aarch64-macos`, `v0.1.7`):
 
-Historical measurement (`lin bench . --samples 5 --time 200ms`, `lin 0.21.3`, `aarch64-macos`, `warmup=50ms`, idle serial run):
-
-| Benchmark | Median | Variance | Throughput | Allocs/op | Notes |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| `BenchConvertRgbaToBgra720p` | `2.6 ms` | ±0.8% | `1.34 GB/s` | `0 B / 0` | Steady-state `dst` reuse (`< 3 ms` soft target) |
-| `BenchConvertRgbaToBgraStridePad` | `640.1 µs` | ±0.5% | `1.34 GB/s` | `0 B / 0` | Padded row stride `2600` B (`< 1 ms` soft target) |
-| `BenchMockPresentRgba320p` | `8.3 µs` | ±0.6% | `34.67 GB/s` | `0 B / 0` | `320x240` mock present (`core.mem.Copy` fast path) |
-| `BenchMockPollEvents128` | `67.4 µs` | ±0.6% | — | `4.1 KB / 3` | 128 mixed events per poll (includes inject + output list) |
+| Benchmark | Median | Throughput | Allocs/op | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `BenchConvertRgbaToBgra720p` | `1.5 ms` | `2.34 GB/s` | `0 B / 0` | Steady-state `dst` reuse |
+| `BenchConvertRgbaToBgraStridePad` | `392.5 us` | `2.19 GB/s` | `0 B / 0` | Padded row stride `2600` B |
+| `BenchMockPresentRgba320p` | `7.7 us` | `37.10 GB/s` | `0 B / 0` | `320x240` mock present (`core.mem.Copy` fast path) |
+| `BenchMockPollEvents128` | `18.4 us` | — | `5.1 KB / 3` | 128 mixed events per poll |
 
 ## Known Limitations
 

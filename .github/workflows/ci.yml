@@ -71,7 +71,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: WASI check
         if: runner.os == 'Linux'
@@ -80,6 +80,12 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
-      - name: Race tests (Linux)
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed -v .
+
+      - name: Race & UBSan tests (Linux)
         if: runner.os == 'Linux'
-        run: lin test --no-cache --race -v .
+        shell: bash
+        run: |
+          lin test --no-cache --race -v .
+          lin test --no-cache --ubsan -v .

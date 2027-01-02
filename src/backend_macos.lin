@@ -4,6 +4,7 @@
 
 @file:When(BuildTarget.OS == .MacOS)
 
+import core.atomic
 import core.ffi
 import dynload
 import core.alloc
@@ -85,22 +86,10 @@ struct PlatformOpenResult {
 
 let gMacApiLock: dynload.LoaderLock = dynload.LoaderLock.New()
 let gMacApiSlot: Channel[MacWindowApi] = Channel[MacWindowApi].New(1)
-let gMacAppReadyLock: dynload.LoaderLock = dynload.LoaderLock.New()
-let gMacAppReadySlot: Channel[Bool] = Channel[Bool].New(1)
+let gMacAppReady: atomic.Bool = atomic.Bool.New(false)
 
 fun MacMarkAppLaunched() -> Bool {
-	gMacAppReadyLock.With { =>
-		match gMacAppReadySlot.TryRecv() {
-			.Ok(done) => {
-				_ = gMacAppReadySlot.TrySend(done)
-				done
-			}
-			_ => {
-				_ = gMacAppReadySlot.TrySend(true)
-				false
-			}
-		}
-	}
+	gMacAppReady.Swap(true)
 }
 
 @NoGC
