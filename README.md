@@ -27,7 +27,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/window" = "0.1.7"
+"lin-community/window" = "0.1.8"
 ```
 
 Example:
@@ -70,16 +70,31 @@ fun RunFrame() -> Unit ! window.WindowError {
 
 All system dynamic libraries are loaded via `dynload.SafeRegistry` and retained for process lifetime (never prematurely `dlclose`d).
 
-## Performance Baselines
+## Performance Baselines & Verification
 
-Recorded with `lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`, `aarch64-macos`, `v0.1.7`):
+Verified on `lin 0.22.0` (`aarch64-macos`) across `native`, `x86_64-linux`, `x86_64-windows`, and `wasm32-wasi` targets, with `18` tests passing (`1` opt-in interactive window smoke skipped by default) across default, `--opt speed`, `--race`, and `--ubsan` (including real macOS Cocoa ABI hidden-window tests, 256-case RGBA stride/bounds fuzzing, 200-wave bounded event-queue chaos, and 8-worker concurrent `MockWindow` race stress):
+
+```bash
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --deny-warnings --target x86_64-linux .
+lin check --deny-warnings --target x86_64-windows .
+lin check --deny-warnings --target wasm32-wasi .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
+```
+
+Recorded with `lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`, `aarch64-macos`, `v0.1.8`):
 
 | Benchmark | Median | Throughput | Allocs/op | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| `BenchConvertRgbaToBgra720p` | `1.5 ms` | `2.34 GB/s` | `0 B / 0` | Steady-state `dst` reuse |
-| `BenchConvertRgbaToBgraStridePad` | `392.5 us` | `2.19 GB/s` | `0 B / 0` | Padded row stride `2600` B |
-| `BenchMockPresentRgba320p` | `7.7 us` | `37.10 GB/s` | `0 B / 0` | `320x240` mock present (`core.mem.Copy` fast path) |
-| `BenchMockPollEvents128` | `18.4 us` | — | `5.1 KB / 3` | 128 mixed events per poll |
+| `BenchConvertRgbaToBgra720p` | `1.4 ms` | `2.42 GB/s` | `0 B / 0` | Steady-state `dst` reuse |
+| `BenchConvertRgbaToBgraStridePad` | `332.1 us` | `2.58 GB/s` | `0 B / 0` | Padded row stride `2600` B |
+| `BenchMockPresentRgba320p` | `7.1 us` | `40.44 GB/s` | `0 B / 0` | `320x240` mock present (`core.mem.Copy` fast path) |
+| `BenchMockPollEvents128` | `17.5 us` | — | `5.1 KB / 3` | 128 mixed events per poll |
 
 ## Known Limitations
 

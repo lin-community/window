@@ -1,0 +1,246 @@
+//! Deterministic pixel-bounds fuzzing, bounded event-queue chaos (200 waves),
+//! and multi-worker `--race` / `--ubsan` concurrency tests for `window`.
+@file:When(BuildTarget.IS_TEST)
+
+import std.sync
+import std.testing
+
+fun NextWindowRng(state: U64) -> U64 {
+	var x = state
+	x = x ^ (x << 13u64)
+	x = x ^ (x >> 7u64)
+	x = x ^ (x << 17u64)
+	x
+}
+
+@Test
+fun TestPixelBoundsAndConversionDeterministicFuzz(t: ^testing.Test) {
+	// 256 adversarial (w, h, stride, bufLen, budget) combinations: never panic or OOB.
+	let scratchBuf: List[U8] = List[U8].WithCapacity(1024)
+	var s: I64 = 0
+	for s < 1024 {
+		scratchBuf.Push((s * 7 & 0xFF) as U8)
+		s += 1
+	}
+	let slice = scratchBuf.AsSlice()
+
+	var rng: U64 = 0x57494E444F575331u64
+	var i: I64 = 0
+	var validHits: I64 = 0
+	for i < 256 {
+		rng = NextWindowRng(rng)
+		let mode = (rng % 5u64) as I64
+		let w = if mode == 0 {
+			((rng >> 8u64) % 16u64) as I32 + 1 as I32
+		} else if mode == 1 {
+			-((rng >> 8u64) % 32u64) as I32
+		} else if mode == 2 {
+			2147483647 as I32
+		} else {
+			((rng >> 8u64) % 64u64) as I32
+		}
+		rng = NextWindowRng(rng)
+		let h = if mode == 0 {
+			((rng >> 8u64) % 12u64) as I32 + 1 as I32
+		} else if mode == 1 {
+			-((rng >> 8u64) % 32u64) as I32
+		} else if mode == 2 {
+			65536 as I32
+		} else {
+			((rng >> 8u64) % 64u64) as I32
+		}
+		rng = NextWindowRng(rng)
+		let stride = if mode == 0 {
+			w * 4 as I32 + ((rng >> 8u64) % 16u64) as I32
+		} else {
+			((rng >> 8u64) % 512u64) as I32 - 32 as I32
+		}
+		let budget: I64 = if mode == 0 { 1024 } else { 512 }
+
+		match ValidateRgbaBounds(slice.Len(), w, h, stride, budget) {
+			.Ok(reqBytes) => {
+				t.Assert(w > 0 as I32 && h > 0 as I32 && stride >= w * 4 as I32)
+				t.Assert(reqBytes <= slice.Len())
+				var dst: List[U8] = []
+				match ConvertRgbaToBgraInto(slice, w, h, stride, var dst) {
+					.Ok(_) => {
+						t.Equal(dst.Len(), w as I64 * h as I64 * 4)
+						// Spot-check first pixel R/B swap & G/A preservation.
+						t.Equal(dst[0], slice[2])
+						t.Equal(dst[1], slice[1])
+						t.Equal(dst[2], slice[0])
+						t.Equal(dst[3], slice[3])
+						validHits += 1
+					}
+					.Err(e) => t.Fail("ConvertRgbaToBgraInto failed after ValidateRgbaBounds Ok: " + e.ToString())
+				}
+			}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+	t.Assert(validHits > 10, "expected valid fuzz cases to exercise conversion path")
+
+	// UnpackRgbaU32Into rejects short pixel slices and preserves endian channel mapping.
+	let packed: List[U32] = [0x11223344u32, 0xAABBCCDDu32]
+	var unpacked: List[U8] = []
+	match UnpackRgbaU32Into(packed.AsSlice(), 2 as I32, 1 as I32, 64, var unpacked) {
+		.Ok(_) => {
+			t.Equal(unpacked.Len(), 8)
+			t.Equal(unpacked[0], 0x11u8)
+			t.Equal(unpacked[1], 0x22u8)
+			t.Equal(unpacked[2], 0x33u8)
+			t.Equal(unpacked[3], 0x44u8)
+			t.Equal(unpacked[4], 0xAAu8)
+			t.Equal(unpacked[7], 0xDDu8)
+		}
+		.Err(e) => t.Fail("UnpackRgbaU32Into valid call failed: " + e.ToString())
+	}
+	match UnpackRgbaU32Into(packed.AsSlice(), 2 as I32, 2 as I32, 64, var unpacked) {
+		.Ok(_) => t.Fail("expected SurfaceBoundsExceeded for short U32 slice")
+		.Err(e) => ExpectErrKind(t, e.kind, .SurfaceBoundsExceeded)
+	}
+}
+
+@Test
+fun TestBoundedEventQueueChaos200Waves(t: ^testing.Test) {
+	var cfg = WindowConfig.Default()
+	cfg.maxEventsPerPoll = 32
+	var win = match Window.OpenMock(cfg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("OpenMock failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		win.Close()
+	}
+
+	var wave: I64 = 0
+	for wave < 200 {
+		var k: I64 = 0
+		for k < 80 {
+			let kind = (wave + k) % 6
+			let res = if kind == 0 {
+				win.InjectMockEvent(WindowEvent.MouseMove{ x: k as F64; y: wave as F64 })
+			} else if kind == 1 {
+				win.InjectMockEvent(WindowEvent.KeyDown{ key: .Space; repeat: false })
+			} else if kind == 2 {
+				win.InjectMockImePreedit("ni", 2, 2)
+			} else if kind == 3 {
+				win.InjectMockImeCommit("你")
+			} else if kind == 4 {
+				win.InjectMockFileDrop(["/mock/file.txt"])
+			} else {
+				win.InjectMockScaleFactorChanged(2.0)
+			}
+			t.Assert(res.IsOk())
+			k += 1
+		}
+		let drained = match win.PollEvents() {
+			.Ok(evs) => evs
+			.Err(e) => {
+				t.Fail("PollEvents failed in wave: " + e.ToString())
+				return
+			}
+		}
+		// Exactly 32 delivered + 1 trailing EventsDropped{ count: 48 }.
+		t.Equal(drained.Len(), 33)
+		match drained[32] {
+			.EventsDropped{ count } => t.Equal(count, 48)
+			_ => t.Fail("expected trailing EventsDropped{48}")
+		}
+		wave += 1
+	}
+
+	// Queue must be completely empty after waves drain.
+	let after = match win.PollEvents() {
+		.Ok(evs) => evs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(after.Len(), 0)
+}
+
+struct WindowRaceAudit {
+	completed: I64
+	allOk: Bool
+}
+
+@Test
+fun TestConcurrentMultiWorkerMockWindowRace(t: ^testing.Test) {
+	let lock = Mutex[WindowRaceAudit].New(WindowRaceAudit{ completed: 0; allOk: true })
+	let wg = sync.WaitGroup.New()
+
+	var w: I64 = 0
+	for w < 8 {
+		wg.Add(1)
+		let workerId = w
+		_ = spawn {
+			var ok = true
+			var cfg = WindowConfig.Default()
+			cfg.title = "worker-" + workerId.ToString()
+			cfg.width = 64 as I32
+			cfg.height = 64 as I32
+			cfg.maxEventsPerPoll = 16
+			match Window.OpenMock(cfg) {
+				.Ok(opened) => {
+					var win = opened
+					let frame = List[U8].WithCapacity(64 * 64 * 4)
+					var bi: I64 = 0
+					for bi < 64 * 64 * 4 {
+						frame.Push((bi + workerId & 0xFF) as U8)
+						bi += 1
+					}
+					var f: I64 = 0
+					for f < 24 {
+						if win.PresentRgba(frame.AsSlice(), 64 as I32, 64 as I32, 256 as I32)
+								.IsErr() {
+							ok = false
+						}
+						if win.InjectMockEvent(WindowEvent.TextInput{ codepoint: 65u32 + f as U32 })
+								.IsErr() {
+							ok = false
+						}
+						if win.PollEvents().IsErr() {
+							ok = false
+						}
+						f += 1
+					}
+					if win.MockPresentCount() != 24 {
+						ok = false
+					}
+					let cands = ResolveWaylandLibraryCandidates("")
+					if cands.Len() == 0 {
+						ok = false
+					}
+					win.Close()
+					if !win.IsClosed() {
+						ok = false
+					}
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			lock.With { st =>
+				st.completed += 1
+				if !ok {
+					st.allOk = false
+				}
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+
+	wg.Wait()
+	let audit = lock.With { st =>
+		WindowRaceAudit{ completed: st.completed; allOk: st.allOk }
+	}
+	t.Equal(audit.completed, 8)
+	t.Assert(audit.allOk)
+}

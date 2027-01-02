@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/window" = "0.1.7"
+"lin-community/window" = "0.1.8"
 ```
 
 示例：
@@ -70,16 +70,31 @@ fun RunFrame() -> Unit ! window.WindowError {
 
 所有系统动态库均经 `dynload.SafeRegistry` 加载并保留至进程退出（严禁提前 `dlclose`）。
 
-## Performance Baselines（性能基线）
+## Performance Baselines & 验证（性能基线与质量门禁）
 
-使用 `lin 0.22.0`（`lin bench --opt speed --time 100ms --samples 3 .`，`aarch64-macos`，`v0.1.7`）实测：
+已在 `lin 0.22.0`（`aarch64-macos`）完成 `native`、`x86_64-linux`、`x86_64-windows` 与 `wasm32-wasi` 四目标检查，并在默认、`--opt speed`、`--race` 与 `--ubsan` 四模式下通过 `18` 项测试（含 macOS 原生 Cocoa ABI 隐藏窗口实测、256 组 RGBA 步幅与越界模糊测试、200 轮有界事件队列洪峰压测及 8 协程并发 `MockWindow` 竞态验证；仅 1 项需显式开启的交互式真窗冒烟默认跳过）：
+
+```bash
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --deny-warnings --target x86_64-linux .
+lin check --deny-warnings --target x86_64-windows .
+lin check --deny-warnings --target wasm32-wasi .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
+```
+
+使用 `lin 0.22.0`（`lin bench --opt speed --time 100ms --samples 3 .`，`aarch64-macos`，`v0.1.8`）实测：
 
 | Benchmark | Median | Throughput | Allocs/op | 备注 |
 | :--- | :---: | :---: | :---: | :--- |
-| `BenchConvertRgbaToBgra720p` | `1.5 ms` | `2.34 GB/s` | `0 B / 0` | 稳态复用 `dst` |
-| `BenchConvertRgbaToBgraStridePad` | `392.5 us` | `2.19 GB/s` | `0 B / 0` | 行填充 stride `2600` B |
-| `BenchMockPresentRgba320p` | `7.7 us` | `37.10 GB/s` | `0 B / 0` | `320x240` mock 呈现（`core.mem.Copy` 快路径） |
-| `BenchMockPollEvents128` | `18.4 us` | — | `5.1 KB / 3` | 单次 128 条混合事件 |
+| `BenchConvertRgbaToBgra720p` | `1.4 ms` | `2.42 GB/s` | `0 B / 0` | 稳态复用 `dst` |
+| `BenchConvertRgbaToBgraStridePad` | `332.1 us` | `2.58 GB/s` | `0 B / 0` | 行填充 stride `2600` B |
+| `BenchMockPresentRgba320p` | `7.1 us` | `40.44 GB/s` | `0 B / 0` | `320x240` mock 呈现（`core.mem.Copy` 快路径） |
+| `BenchMockPollEvents128` | `17.5 us` | — | `5.1 KB / 3` | 单次 128 条混合事件 |
 
 ## Known Limitations（已知限制）
 
